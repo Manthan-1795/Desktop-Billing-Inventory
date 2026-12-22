@@ -214,6 +214,7 @@ function stageBackend(destBackend) {
   fs.cpSync(path.join(backendSrc, 'public'), path.join(destBackend, 'public'), { recursive: true });
   fs.cpSync(path.join(backendSrc, 'src'), path.join(destBackend, 'src'), { recursive: true });
   fs.copyFileSync(path.join(backendSrc, 'composer.json'), path.join(destBackend, 'composer.json'));
+  fs.copyFileSync(path.join(backendSrc, '.env.example'), path.join(destBackend, '.env.example'));
   if (fs.existsSync(path.join(backendSrc, 'composer.lock'))) {
     fs.copyFileSync(path.join(backendSrc, 'composer.lock'), path.join(destBackend, 'composer.lock'));
   }
