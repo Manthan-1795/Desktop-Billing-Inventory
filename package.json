@@ -1,0 +1,71 @@
+{
+  "name": "desktop-billing-inventory",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Offline-first Windows Desktop Billing and Inventory Management System",
+  "main": "electron/main.js",
+  "scripts": {
+    "dev:frontend": "npm --prefix frontend run dev",
+    "dev:backend": "php -S 127.0.0.1:8080 -t backend/public",
+    "dev:electron": "electron .",
+    "dev": "node scripts/dev.mjs",
+    "build:frontend": "npm --prefix frontend run build",
+    "build": "npm run build:frontend",
+    "pack:prepare": "node scripts/prepare-runtime.mjs",
+    "dist:win": "npm run build && npm run pack:prepare && electron-builder --win nsis --x64"
+  },
+  "build": {
+    "appId": "com.desktopbilling.inventory",
+    "productName": "Desktop Billing & Inventory",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "electron/**/*",
+      "frontend/dist/**/*",
+      "package.json",
+      "!**/node_modules/*/{CHANGELOG.md,README.md,README,readme.md,readme}"
+    ],
+    "extraResources": [
+      {
+        "from": "build-resources/runtime",
+        "to": "runtime"
+      },
+      {
+        "from": "build-resources/backend",
+        "to": "backend"
+      },
+      {
+        "from": "database",
+        "to": "database"
+      },
+      {
+        "from": "THIRD_PARTY_LICENSES.txt",
+        "to": "THIRD_PARTY_LICENSES.txt"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build-resources/icon.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Desktop Billing & Inventory",
+      "deleteAppDataOnUninstall": false
+    }
+  },
+  "devDependencies": {
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0"
+  }
+}

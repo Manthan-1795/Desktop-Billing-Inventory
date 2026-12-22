@@ -1,0 +1,29 @@
+# Dependencies
+node_modules/
+frontend/node_modules/
+backend/vendor/
+
+# Environment & Secrets
+.env
+backend/.env
+*.local
+
+# Build Outputs
+frontend/dist/
+dist/
+build/
+build-resources/
+out/
+
+# Logs & Storage
+*.log
+npm-debug.log*
+backend/storage/*.log
+backend/storage/cache/*
+!backend/storage/.gitkeep
+
+# OS & IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

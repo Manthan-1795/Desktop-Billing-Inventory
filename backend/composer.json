@@ -1,0 +1,39 @@
+{
+  "name": "desktop-billing-inventory/backend",
+  "description": "Offline-first PHP 8.4 REST API for Desktop Billing and Inventory Management System",
+  "type": "project",
+  "require": {
+    "php": "^8.4",
+    "dompdf/dompdf": "^3.1",
+    "robmorgan/phinx": "^0.16.12",
+    "vlucas/phpdotenv": "^5.6"
+  },
+  "scripts": {
+    "migrate": "phinx migrate -c phinx.php",
+    "migrate:status": "phinx status -c phinx.php",
+    "migrate:rollback": "phinx rollback -c phinx.php",
+    "seed": "phinx seed:run -c phinx.php",
+    "test": [
+      "php tests/ApiFoundationTest.php",
+      "php tests/DashboardApiTest.php",
+      "php tests/InventoryApiTest.php",
+      "php tests/PartyApiTest.php",
+      "php tests/PurchaseApiTest.php",
+      "php tests/InvoiceApiTest.php",
+      "php tests/FinanceApiTest.php",
+      "php tests/ReportApiTest.php",
+      "php tests/SettingsBackupAuthTest.php",
+      "php tests/RouteAuthHardeningTest.php",
+      "php tests/ClothingVariantsTest.php"
+    ]
+  },
+  "autoload": {
+    "psr-4": {
+      "App\\": "src/"
+    }
+  },
+  "config": {
+    "optimize-autoloader": true,
+    "sort-packages": true
+  }
+}

@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Starting Desktop Billing &amp; Inventory</title>
+  <style>
+    body {
+      margin: 0;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      background: #0f172a;
+      color: #f8fafc;
+      font-family: "Segoe UI", system-ui, sans-serif;
+      user-select: none;
+    }
+    .spinner {
+      width: 34px;
+      height: 34px;
+      border: 3px solid rgba(59, 130, 246, 0.25);
+      border-top-color: #3b82f6;
+      border-radius: 50%;
+      animation: spin 0.8s linear infinite;
+      margin-bottom: 16px;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    h1 { font-size: 16px; font-weight: 600; margin: 0 0 6px 0; }
+    p { font-size: 12px; color: #94a3b8; margin: 0; }
+  </style>
+</head>
+<body>
+  <div class="spinner"></div>
+  <h1>Desktop Billing &amp; Inventory</h1>
+  <p id="status">Starting local database and API services...</p>
+</body>
+</html>

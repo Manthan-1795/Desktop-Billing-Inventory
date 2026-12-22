@@ -1,0 +1,24 @@
+THIRD-PARTY SOFTWARE LICENSES AND NOTICES
+Desktop Billing & Inventory
+
+This distribution bundles or depends on the following third-party components:
+
+1. Electron (MIT License)
+   https://github.com/electron/electron/blob/main/LICENSE
+
+2. PHP 8.4 (PHP License 3.01)
+   https://www.php.net/license/3_01.txt
+   Includes OpenSSL, ICU, libsodium, zlib, libcurl, libgd, and related runtime DLLs under their respective permissive/open-source licenses.
+
+3. MySQL Community Server 8.4 LTS (GNU General Public License, Version 2.0)
+   https://downloads.mysql.com/docs/licenses/mysqld-8.4-gpl-en.pdf
+   Notice: MySQL Community Edition is distributed under the GPLv2. The application communicates with the bundled local MySQL daemon over TCP (`127.0.0.1`) via PHP PDO (`mysqlnd`), and does not link GPL MySQL server code into the Electron/React/PHP application binaries. If distributing this installer externally, comply with GPLv2 source-offer requirements for the MySQL Community Server binaries or substitute a commercially licensed MySQL distribution.
+
+4. Composer & PHP Packages
+   - robmorgan/phinx (MIT)
+   - dompdf/dompdf (LGPL-2.1)
+   - vlucas/phpdotenv (BSD-3-Clause)
+   See vendor/*/LICENSE in the installed resources\backend\vendor directory for full texts.
+
+5. Frontend Packages
+   React, Vite, Tailwind CSS, Axios, React Router, Zustand, Recharts, Lucide React, React Hook Form, Zod (MIT License).
