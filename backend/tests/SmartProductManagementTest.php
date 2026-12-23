@@ -16,6 +16,15 @@ use App\Services\BackupService;
 use App\Services\ProductService;
 
 Env::load(dirname(__DIR__));
+$testAssetsDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'dbi_smart_prod_assets_' . getmypid();
+$testBackupDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'dbi_smart_prod_backups_' . getmypid();
+$testConfigDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'dbi_smart_prod_config_' . getmypid();
+putenv('APP_ASSETS_DIR=' . $testAssetsDir);
+$_ENV['APP_ASSETS_DIR'] = $testAssetsDir;
+putenv('APP_BACKUP_DIR=' . $testBackupDir);
+$_ENV['APP_BACKUP_DIR'] = $testBackupDir;
+putenv('APP_CONFIG_DIR=' . $testConfigDir);
+$_ENV['APP_CONFIG_DIR'] = $testConfigDir;
 $pdo = Database::connect();
 
 $passed = 0;

@@ -113,7 +113,7 @@ if (gotInstanceLock) {
       await printWin.loadURL(`${apiOrigin}/api/v1/invoices/${id}/print`, loadOpts);
       return await new Promise((resolve) => {
         printWin.webContents.print(
-          { silent: false, printBackground: true, pageSize: 'A4' },
+          { silent: false, printBackground: true, pageSize: 'A5' },
           (success, failureReason) => {
             if (!printWin.isDestroyed()) {
               printWin.close();
@@ -131,6 +131,55 @@ if (gotInstanceLock) {
         printWin.close();
       }
       return { success: false, error: err?.message || 'Unable to load invoice for printing.' };
+    }
+  });
+
+  ipcMain.handle('html:print', async (_event, payload) => {
+    const html = typeof payload?.html === 'string' ? payload.html : '';
+    if (!html.trim()) {
+      return { success: false, error: 'Nothing to print.' };
+    }
+    const opts = payload?.options && typeof payload.options === 'object' ? payload.options : {};
+
+    const printWin = new BrowserWindow({
+      show: false,
+      webPreferences: {
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        webSecurity: true,
+      },
+    });
+
+    try {
+      await printWin.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+      return await new Promise((resolve) => {
+        printWin.webContents.print(
+          {
+            silent: false,
+            printBackground: true,
+            pageSize: opts.pageSize || 'A4',
+            landscape: Boolean(opts.landscape),
+            scaleFactor: Number.isFinite(Number(opts.scaleFactor)) ? Number(opts.scaleFactor) : 100,
+            margins: opts.margins || { marginType: 'none' },
+          },
+          (success, failureReason) => {
+            if (!printWin.isDestroyed()) {
+              printWin.close();
+            }
+            resolve(
+              success
+                ? { success: true }
+                : { success: false, error: failureReason || 'Print cancelled or printer unavailable.' }
+            );
+          }
+        );
+      });
+    } catch (err) {
+      if (!printWin.isDestroyed()) {
+        printWin.close();
+      }
+      return { success: false, error: err?.message || 'Unable to print document.' };
     }
   });
 

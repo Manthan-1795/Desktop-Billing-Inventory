@@ -11,8 +11,9 @@ export async function fetchInvoiceDetail(id) {
   return res.data?.data;
 }
 
-export async function createInvoice(payload) {
-  const res = await apiClient.post('/v1/invoices', payload);
+export async function createInvoice(payload, idempotencyKey = null) {
+  const headers = idempotencyKey ? { 'X-Idempotency-Key': idempotencyKey } : undefined;
+  const res = await apiClient.post('/v1/invoices', payload, { headers });
   return res.data;
 }
 
@@ -21,8 +22,9 @@ export async function updateInvoiceDraft(id, payload) {
   return res.data;
 }
 
-export async function finalizeInvoice(id) {
-  const res = await apiClient.patch(`/v1/invoices/${id}/finalize`);
+export async function finalizeInvoice(id, idempotencyKey = null) {
+  const headers = idempotencyKey ? { 'X-Idempotency-Key': idempotencyKey } : undefined;
+  const res = await apiClient.patch(`/v1/invoices/${id}/finalize`, null, { headers });
   return res.data;
 }
 

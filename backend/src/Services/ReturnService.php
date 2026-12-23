@@ -205,7 +205,16 @@ final class ReturnService
             return $rid;
         });
 
-        return $this->getSalesReturn($returnId);
+        $ret = $this->getSalesReturn($returnId);
+        AuditService::log(
+            'sales_return.created',
+            'sales_return',
+            $returnId,
+            "Sales return {$ret['return_number']} recorded for invoice #{$ret['invoice_id']} — ₹{$ret['total_amount']}",
+            null,
+            ['return_number' => $ret['return_number'], 'invoice_id' => $ret['invoice_id'], 'total_amount' => $ret['total_amount']]
+        );
+        return $ret;
     }
 
     public function listPurchaseReturns(array $filters): array

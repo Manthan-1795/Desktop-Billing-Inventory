@@ -11,8 +11,13 @@ final class UnitRepository extends BaseRepository
      */
     public function listAll(?int $isActive = null): array
     {
-        $where = $isActive !== null ? 'WHERE u.is_active = :is_active' : '';
-        $params = $isActive !== null ? ['is_active' => $isActive] : [];
+        $conditions = ["LOWER(u.short_name) = 'pcs'"];
+        $params = [];
+        if ($isActive !== null) {
+            $conditions[] = 'u.is_active = :is_active';
+            $params['is_active'] = $isActive;
+        }
+        $where = 'WHERE ' . implode(' AND ', $conditions);
 
         return $this->fetchAll(
             "SELECT
@@ -30,6 +35,24 @@ final class UnitRepository extends BaseRepository
              GROUP BY u.id
              ORDER BY u.name ASC",
             $params
+        );
+    }
+
+    public function findPiecesUnit(): ?array
+    {
+        return $this->fetchOne(
+            "SELECT
+                u.id,
+                u.name,
+                u.short_name,
+                u.allow_decimal,
+                u.is_active,
+                u.created_at,
+                u.updated_at
+             FROM units u
+             WHERE LOWER(u.short_name) = 'pcs'
+             ORDER BY u.id ASC
+             LIMIT 1"
         );
     }
 

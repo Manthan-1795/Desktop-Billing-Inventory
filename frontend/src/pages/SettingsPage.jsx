@@ -57,6 +57,7 @@ import {
 } from '../services/settingsService';
 import { normalizeApiError } from '../services/api';
 import { useAuthStore } from '../stores/authStore';
+import { useSettingsStore } from '../stores/settingsStore';
 import { useUiStore } from '../stores/uiStore';
 import { useToastStore } from '../stores/toastStore';
 import { formatDateTime } from '../utils/formatters';
@@ -86,9 +87,22 @@ export default function SettingsPage() {
   const [authError, setAuthError] = useState('');
   const [authBusy, setAuthBusy] = useState(false);
 
+  const setBusinessProfile = useSettingsStore((s) => s.setBusinessProfile);
+  const bumpLogoVersion = useSettingsStore((s) => s.bumpLogoVersion);
+
   // Settings forms
   const [company, setCompany] = useState({
     company_name: '',
+    tagline: '',
+    invoice_header_name: '',
+    barcode_footer_text: 'SIMRAN COLLECTION',
+    authorized_signatory_label: 'Authorized Signatory',
+    show_barcode_footer: true,
+    show_invoice_logo: true,
+    show_business_address: true,
+    show_contact_details: true,
+    show_gstin: true,
+    show_tagline: true,
     legal_name: '',
     gstin: '',
     pan: '',
@@ -101,6 +115,7 @@ export default function SettingsPage() {
     address_line2: '',
     city: '',
     pincode: '',
+    country: 'India',
     has_logo: false,
   });
   const [logoVer, setLogoVer] = useState(0);
@@ -235,6 +250,7 @@ export default function SettingsPage() {
     try {
       const saved = await updateCompanySettings(company);
       setCompany((prev) => ({ ...prev, ...saved }));
+      setBusinessProfile(saved);
       addToast({ title: 'Company profile saved', variant: 'success' });
     } catch (err) {
       addToast({ title: 'Save failed', description: normalizeApiError(err).message, variant: 'error' });
@@ -250,6 +266,7 @@ export default function SettingsPage() {
       await uploadCompanyLogo(file);
       setCompany((prev) => ({ ...prev, has_logo: true }));
       setLogoVer((v) => v + 1);
+      bumpLogoVersion();
       addToast({ title: 'Company logo uploaded', variant: 'success' });
     } catch (err) {
       addToast({ title: 'Upload failed', description: normalizeApiError(err).message, variant: 'error' });
@@ -529,7 +546,8 @@ export default function SettingsPage() {
               </div>
 
               <div className="grid gap-4 sm:grid-cols-2">
-                <Input label="Company Name" required value={company.company_name || ''} onChange={(e) => setCompany((c) => ({ ...c, company_name: e.target.value }))} />
+                <Input label="Business / Shop Name" required value={company.company_name || ''} onChange={(e) => setCompany((c) => ({ ...c, company_name: e.target.value }))} />
+                <Input label="Tagline (Optional)" placeholder="e.g. Ethnic & Designer Wear" value={company.tagline || ''} onChange={(e) => setCompany((c) => ({ ...c, tagline: e.target.value }))} />
                 <Input label="Legal Name" value={company.legal_name || ''} onChange={(e) => setCompany((c) => ({ ...c, legal_name: e.target.value }))} />
                 <Input label="GSTIN" value={company.gstin || ''} onChange={(e) => setCompany((c) => ({ ...c, gstin: e.target.value }))} />
                 <Input label="PAN" value={company.pan || ''} onChange={(e) => setCompany((c) => ({ ...c, pan: e.target.value }))} />
@@ -538,9 +556,70 @@ export default function SettingsPage() {
                 <Input label="Phone" value={company.phone || ''} onChange={(e) => setCompany((c) => ({ ...c, phone: e.target.value }))} />
                 <Input label="Email" type="email" value={company.email || ''} onChange={(e) => setCompany((c) => ({ ...c, email: e.target.value }))} />
                 <Input label="Website" value={company.website || ''} onChange={(e) => setCompany((c) => ({ ...c, website: e.target.value }))} />
-                <Input label="City" value={company.city || ''} onChange={(e) => setCompany((c) => ({ ...c, city: e.target.value }))} />
                 <Input label="Address Line 1" value={company.address_line1 || ''} onChange={(e) => setCompany((c) => ({ ...c, address_line1: e.target.value }))} />
+                <Input label="Address Line 2" value={company.address_line2 || ''} onChange={(e) => setCompany((c) => ({ ...c, address_line2: e.target.value }))} />
+                <Input label="City" value={company.city || ''} onChange={(e) => setCompany((c) => ({ ...c, city: e.target.value }))} />
                 <Input label="PIN Code" value={company.pincode || ''} onChange={(e) => setCompany((c) => ({ ...c, pincode: e.target.value }))} />
+                <Input label="Country" value={company.country || 'India'} onChange={(e) => setCompany((c) => ({ ...c, country: e.target.value }))} />
+              </div>
+
+              <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/50 p-4 space-y-3">
+                <div>
+                  <h4 className="text-sm font-semibold text-[var(--text-primary)]">Document &amp; Barcode Customization</h4>
+                  <p className="text-xs text-[var(--text-muted)]">Control how your business details appear on Tax Invoices and A4 Barcode Labels.</p>
+                </div>
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <Input
+                    label="Invoice Header Name (Optional)"
+                    placeholder="Defaults to Business / Shop Name"
+                    value={company.invoice_header_name || ''}
+                    onChange={(e) => setCompany((c) => ({ ...c, invoice_header_name: e.target.value }))}
+                  />
+                  <Input
+                    label="Barcode Label Footer Text"
+                    placeholder="SIMRAN COLLECTION"
+                    value={company.barcode_footer_text ?? ''}
+                    onChange={(e) => setCompany((c) => ({ ...c, barcode_footer_text: e.target.value }))}
+                  />
+                  <Input
+                    label="Authorized Signatory Label"
+                    placeholder="Authorized Signatory"
+                    value={company.authorized_signatory_label ?? ''}
+                    onChange={(e) => setCompany((c) => ({ ...c, authorized_signatory_label: e.target.value }))}
+                  />
+                </div>
+                <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3 pt-1">
+                  <Checkbox
+                    label="Show Business Name on Barcode Labels"
+                    checked={company.show_barcode_footer !== false}
+                    onChange={(e) => setCompany((c) => ({ ...c, show_barcode_footer: e.target.checked }))}
+                  />
+                  <Checkbox
+                    label="Show Logo on Tax Invoices"
+                    checked={company.show_invoice_logo !== false}
+                    onChange={(e) => setCompany((c) => ({ ...c, show_invoice_logo: e.target.checked }))}
+                  />
+                  <Checkbox
+                    label="Show Tagline on Tax Invoices"
+                    checked={company.show_tagline !== false}
+                    onChange={(e) => setCompany((c) => ({ ...c, show_tagline: e.target.checked }))}
+                  />
+                  <Checkbox
+                    label="Show Address on Tax Invoices"
+                    checked={company.show_business_address !== false}
+                    onChange={(e) => setCompany((c) => ({ ...c, show_business_address: e.target.checked }))}
+                  />
+                  <Checkbox
+                    label="Show Contact Details on Tax Invoices"
+                    checked={company.show_contact_details !== false}
+                    onChange={(e) => setCompany((c) => ({ ...c, show_contact_details: e.target.checked }))}
+                  />
+                  <Checkbox
+                    label="Show GSTIN on Tax Invoices"
+                    checked={company.show_gstin !== false}
+                    onChange={(e) => setCompany((c) => ({ ...c, show_gstin: e.target.checked }))}
+                  />
+                </div>
               </div>
 
               <div className="flex justify-end">

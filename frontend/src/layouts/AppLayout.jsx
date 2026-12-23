@@ -6,12 +6,20 @@ import { AuthScreen } from '../components/AuthScreen';
 import { PageLoader, ToastContainer } from '../components/ui';
 import { fetchAuthStatus } from '../services/settingsService';
 import { useAuthStore } from '../stores/authStore';
+import { useSettingsStore } from '../stores/settingsStore';
 
 export function AppLayout() {
   const token = useAuthStore((s) => s.token);
   const user = useAuthStore((s) => s.user);
   const checked = useAuthStore((s) => s.checked);
   const setAuthState = useAuthStore((s) => s.setAuthState);
+  const loadBusinessProfile = useSettingsStore((s) => s.loadBusinessProfile);
+
+  useEffect(() => {
+    if (user) {
+      loadBusinessProfile(true);
+    }
+  }, [user, loadBusinessProfile]);
 
   useEffect(() => {
     let active = true;

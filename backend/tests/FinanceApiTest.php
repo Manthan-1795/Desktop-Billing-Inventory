@@ -92,6 +92,9 @@ try {
         $catId = (int) $catRepo->listAll()[0]['id'];
         $unitId = (int) $unitRepo->listAll()[0]['id'];
         $today = (new DateTimeImmutable('today'))->format('Y-m-d');
+        $baseDash = $dashService->getDashboardData('7d');
+        $baseReceivableCents = (int) round(((float) ($baseDash['summary']['customer_receivables'] ?? 0)) * 100);
+        $basePayableCents = (int) round(((float) ($baseDash['summary']['supplier_payables'] ?? 0)) * 100);
 
         $custId = $custRepo->create(['name' => 'Fin Customer', 'phone' => null, 'email' => null, 'gstin' => null, 'state_name' => 'MH', 'state_code' => '27', 'billing_address' => null, 'shipping_address' => null, 'is_active' => true, 'notes' => null]);
         $suppId = $suppRepo->create(['name' => 'Fin Supplier', 'contact_person' => null, 'phone' => null, 'email' => null, 'gstin' => null, 'state_name' => 'MH', 'state_code' => '27', 'address' => null, 'is_active' => true, 'notes' => null]);
@@ -211,11 +214,13 @@ try {
         assertFin($overPr, 'Purchase over-return prevented with 422');
 
         // Dashboard balance compatibility:
-        // Invoice 944 - paid 300 - returns 472 = 172.00 receivable
-        // Purchase 590 - paid 0 - returns 236 = 354.00 payable
+        // Invoice 944 - paid 300 - returns 472 = +172.00 receivable
+        // Purchase 590 - paid 0 - returns 236 = +354.00 payable
         $dash = $dashService->getDashboardData('7d');
+        $recvDeltaCents = (int) round(((float) ($dash['summary']['customer_receivables'] ?? 0)) * 100) - $baseReceivableCents;
+        $payDeltaCents = (int) round(((float) ($dash['summary']['supplier_payables'] ?? 0)) * 100) - $basePayableCents;
         assertFin(
-            $dash['summary']['customer_receivables'] === '172.00' && $dash['summary']['supplier_payables'] === '354.00',
+            $recvDeltaCents === 17200 && $payDeltaCents === 35400,
             'Dashboard receivables (172.00) and payables (354.00) account for payments and returns'
         );
 

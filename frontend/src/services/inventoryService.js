@@ -50,8 +50,9 @@ export async function fetchProductDetail(id) {
   return res.data?.data;
 }
 
-export async function createProduct(payload) {
-  const res = await apiClient.post('/v1/products', payload);
+export async function createProduct(payload, idempotencyKey = null) {
+  const headers = idempotencyKey ? { 'X-Idempotency-Key': idempotencyKey } : undefined;
+  const res = await apiClient.post('/v1/products', payload, { headers });
   return res.data;
 }
 
@@ -89,6 +90,11 @@ export async function deleteProductImage(id) {
 export async function fetchNextProductSku(prefix = 'CL') {
   const res = await apiClient.get('/v1/products/next-sku', { params: { prefix } });
   return res.data?.data?.sku || '';
+}
+
+export async function lookupVariantByBarcode(code) {
+  const res = await apiClient.get(`/v1/products/barcode/${encodeURIComponent(code)}`);
+  return res.data?.data;
 }
 
 export async function duplicateProduct(id, payload) {
@@ -163,7 +169,8 @@ export async function fetchStockMovements(params = {}) {
   return res.data?.data || { items: [], pagination: { page: 1, total_pages: 1, total: 0 } };
 }
 
-export async function createStockAdjustment(payload) {
-  const res = await apiClient.post('/v1/inventory/adjustments', payload);
+export async function createStockAdjustment(payload, idempotencyKey = null) {
+  const headers = idempotencyKey ? { 'X-Idempotency-Key': idempotencyKey } : undefined;
+  const res = await apiClient.post('/v1/inventory/adjustments', payload, { headers });
   return res.data;
 }

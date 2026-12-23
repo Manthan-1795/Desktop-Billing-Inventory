@@ -51,9 +51,9 @@ $prodService = new ProductService();
 $invService = new InventoryService();
 $dashService = new DashboardService();
 
-// 1. Unit listing (seeded reference units)
+// 1. Unit listing (Pieces-only unit system)
 $units = $unitRepo->listAll();
-assertInv(count($units) >= 9, 'Unit listing returns seeded reference units');
+assertInv(count($units) === 1 && strtolower((string) ($units[0]['short_name'] ?? '')) === 'pcs', 'Unit listing returns only Pieces (pcs)');
 
 // 2. Category validation & unsupported method check
 $catCtrl = new CategoryController($catRepo);
@@ -167,6 +167,9 @@ try {
         // Category delete protection when referenced by products
         assertInv($catRepo->countProducts($catId) === 1, 'Referenced category reports product_count = 1');
 
+        // Dashboard low-stock compatibility (baseline before stock decrease)
+        $baseLowStockCount = (int) ($dashService->getDashboardData('7d')['summary']['low_stock_variant_count'] ?? 0);
+
         // Product editing (must preserve current_stock)
         $updated = $prodService->update($prodId, [
             'category_id' => $catId,
@@ -257,13 +260,16 @@ try {
 
         // Dashboard low-stock compatibility
         $dash = $dashService->getDashboardData('7d');
-        $foundLow = false;
+        $foundInTop = false;
         foreach ($dash['low_stock_products'] as $low) {
             if ((int) $low['id'] === $prodId && $low['stock_status'] === 'low_stock') {
-                $foundLow = true;
+                $foundInTop = true;
             }
         }
-        assertInv($foundLow, 'Phase 6 dashboard reflects low-stock product after stock decrease');
+        $countIncremented = (int) ($dash['summary']['low_stock_variant_count'] ?? 0) === $baseLowStockCount + 1;
+        $invLow = $invService->listVariants(['search' => 'TEST-SKU-001', 'stock_status' => 'low_stock', 'page' => 1, 'per_page' => 10]);
+        $foundInInventory = count($invLow['items']) >= 1 && (int) ($invLow['items'][0]['product_id'] ?? 0) === $prodId;
+        assertInv(($foundInTop || $countIncremented) && $foundInInventory, 'Phase 6 dashboard reflects low-stock product after stock decrease');
 
         throw new InvTestRollback();
     });

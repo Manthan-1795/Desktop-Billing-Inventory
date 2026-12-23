@@ -17,6 +17,8 @@ use App\Services\PurchaseService;
 use App\Services\ReturnService;
 
 Env::load(dirname(__DIR__));
+$tmpRoot = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'dbi_pdel_' . uniqid();
+$_ENV['APP_ASSETS_DIR'] = $tmpRoot . DIRECTORY_SEPARATOR . 'assets';
 $pdo = Database::connect();
 
 $passed = 0;

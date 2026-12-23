@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Pencil, Plus } from 'lucide-react';
 import {
   Badge,
@@ -22,6 +22,7 @@ import {
   updateExpense,
 } from '../services/financeService';
 import { normalizeApiError } from '../services/api';
+import { executeIdempotentRequest } from '../utils/idempotency';
 import { useToastStore } from '../stores/toastStore';
 import { formatCurrency, formatDate } from '../utils/formatters';
 import { getTodayDateStr } from '../utils/validators';
@@ -53,6 +54,8 @@ export default function ExpensesPage() {
   const [editing, setEditing] = useState(null);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState('');
+  const submitLockRef = useRef(false);
+  const expenseKeyRef = useRef(null);
   const [form, setForm] = useState({
     expense_category_id: '',
     expense_date: getTodayDateStr(),
@@ -127,10 +130,12 @@ export default function ExpensesPage() {
 
   const handleSave = async (e) => {
     e.preventDefault();
+    if (submitLockRef.current) return;
     if (!form.title.trim() || !form.expense_category_id || Number(form.amount || 0) <= 0) {
       setFormError('Title, category, and positive amount are required.');
       return;
     }
+    submitLockRef.current = true;
     setSaving(true);
     setFormError('');
     const payload = {
@@ -149,14 +154,20 @@ export default function ExpensesPage() {
         await updateExpense(editing.id, payload);
         addToast({ title: 'Expense updated', variant: 'success' });
       } else {
-        await createExpense(payload);
-        addToast({ title: 'Expense recorded', variant: 'success' });
+        const { recoveredMessage } = await executeIdempotentRequest({
+          keyRef: expenseKeyRef,
+          prefix: 'exp',
+          fn: (key) => createExpense(payload, key),
+          alreadyCommittedMessage: 'This expense was already recorded.',
+        });
+        addToast({ title: recoveredMessage || 'Expense recorded', variant: 'success' });
       }
       setModalOpen(false);
       loadExpenses();
     } catch (err) {
       setFormError(normalizeApiError(err).message);
     } finally {
+      submitLockRef.current = false;
       setSaving(false);
     }
   };

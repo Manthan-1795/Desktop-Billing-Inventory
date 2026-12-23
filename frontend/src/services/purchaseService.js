@@ -10,8 +10,9 @@ export async function fetchPurchaseDetail(id) {
   return res.data?.data;
 }
 
-export async function createPurchase(payload) {
-  const res = await apiClient.post('/v1/purchases', payload);
+export async function createPurchase(payload, idempotencyKey = null) {
+  const headers = idempotencyKey ? { 'X-Idempotency-Key': idempotencyKey } : undefined;
+  const res = await apiClient.post('/v1/purchases', payload, { headers });
   return res.data;
 }
 
@@ -20,8 +21,9 @@ export async function updatePurchaseDraft(id, payload) {
   return res.data;
 }
 
-export async function receivePurchase(id) {
-  const res = await apiClient.patch(`/v1/purchases/${id}/receive`);
+export async function receivePurchase(id, idempotencyKey = null) {
+  const headers = idempotencyKey ? { 'X-Idempotency-Key': idempotencyKey } : undefined;
+  const res = await apiClient.patch(`/v1/purchases/${id}/receive`, null, { headers });
   return res.data;
 }
 

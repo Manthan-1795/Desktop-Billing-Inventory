@@ -113,6 +113,8 @@ try {
     ): void {
         $catId = (int) $catRepo->listAll()[0]['id'];
         $unitId = (int) $unitRepo->listAll()[0]['id'];
+        $baseDash = $dashService->getDashboardData('7d');
+        $baseMonthPurchasesCents = (int) round(((float) ($baseDash['summary']['month_purchases'] ?? 0)) * 100);
 
         $suppId = $suppRepo->create([
             'name' => 'Purchase Test Supplier',
@@ -199,7 +201,8 @@ try {
         assertPur(count($list['items']) === 1, 'Purchase search, status filter, and pagination work');
 
         $dash = $dashService->getDashboardData('7d');
-        assertPur($dash['summary']['month_purchases'] === '472.00' && count($dash['recent_purchases']) >= 1, 'Dashboard reflects monthly purchase total and recent purchases');
+        $monthPurchasesDeltaCents = (int) round(((float) ($dash['summary']['month_purchases'] ?? 0)) * 100) - $baseMonthPurchasesCents;
+        assertPur($monthPurchasesDeltaCents === 47200 && count($dash['recent_purchases']) >= 1, 'Dashboard reflects monthly purchase total and recent purchases');
 
         // Cancel received purchase -> reverses stock back to 10 via purchase_cancel movement
         $cancelled = $purService->cancel($draftId);

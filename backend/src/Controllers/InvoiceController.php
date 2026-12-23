@@ -32,6 +32,7 @@ final class InvoiceController
             'customer_id' => 'nullable|integer|min_value:1',
             'status' => 'nullable|in:all,draft,finalized,cancelled',
             'payment_status' => 'nullable|in:all,unpaid,partial,paid',
+            'return_status' => 'nullable|in:all,none,partial,full,returned',
             'date_from' => 'nullable|date',
             'date_to' => 'nullable|date',
             'sort_by' => 'nullable|in:invoice_date,invoice_number,total_amount,created_at',
@@ -40,6 +41,7 @@ final class InvoiceController
 
         $status = ($query['status'] ?? 'all') === 'all' ? null : $query['status'];
         $paymentStatus = ($query['payment_status'] ?? 'all') === 'all' ? null : $query['payment_status'];
+        $returnStatus = ($query['return_status'] ?? 'all') === 'all' ? null : $query['return_status'];
 
         $result = $this->service->list([
             'page' => $query['page'] ?? 1,
@@ -48,6 +50,7 @@ final class InvoiceController
             'customer_id' => $query['customer_id'] ?? null,
             'status' => $status,
             'payment_status' => $paymentStatus,
+            'return_status' => $returnStatus,
             'date_from' => $query['date_from'] ?? null,
             'date_to' => $query['date_to'] ?? null,
             'sort_by' => $query['sort_by'] ?? 'invoice_date',

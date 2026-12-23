@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-import { Plus, Receipt, Search, Trash2, UserPlus, X } from 'lucide-react';
+import { Plus, Printer, Receipt, RotateCcw, Search, Trash2, UserPlus, X } from 'lucide-react';
 import {
   Button,
   Card,
@@ -20,13 +20,19 @@ import {
   VariantSearchSelect,
 } from '../components/ui';
 import { fetchCustomers } from '../services/partyService';
-import { fetchProducts } from '../services/inventoryService';
+import { fetchProducts, lookupVariantByBarcode } from '../services/inventoryService';
 import {
   createInvoice,
   fetchInvoiceDetail,
+  finalizeInvoice,
+  printInvoiceDocument,
   updateInvoiceDraft,
 } from '../services/invoiceService';
+import { recordCustomerPayment } from '../services/financeService';
+import { BillingSalesReturnModal } from '../components/BillingSalesReturnModal';
 import { normalizeApiError } from '../services/api';
+import { executeIdempotentRequest } from '../utils/idempotency';
+import { mergeOrAddBillingItem, mergeRowOnVariantSelection } from '../utils/billingItems';
 import { useToastStore } from '../stores/toastStore';
 import { formatCurrency, formatQuantity } from '../utils/formatters';
 import { getTodayDateStr, isNotFutureDate, isValidDateStr } from '../utils/validators';
@@ -114,12 +120,22 @@ export default function BillingPage() {
   const [submitError, setSubmitError] = useState('');
   const [customerSearch, setCustomerSearch] = useState('');
   const [customerDropdownOpen, setCustomerDropdownOpen] = useState(false);
+  const [walkInCustomer, setWalkInCustomer] = useState(!draftId && !customerIdParam);
+  const [paymentMethod, setPaymentMethod] = useState('cash');
+  const [amountReceived, setAmountReceived] = useState('0.00');
+  const [amountReceivedOverridden, setAmountReceivedOverridden] = useState(false);
+  const [salesReturnOpen, setSalesReturnOpen] = useState(false);
+  const submitLockRef = useRef(false);
+  const invoiceKeyRef = useRef(null);
+  const paymentKeyRef = useRef(null);
+  const savedInvoiceRef = useRef(null);
   const customerBoxRef = useRef(null);
+  const itemsScrollRef = useRef(null);
 
   const [form, setForm] = useState({
     customer_id: '',
     invoice_date: getTodayDateStr(),
-    due_date: '',
+    due_date: getTodayDateStr(),
     supply_type: 'intra_state',
     is_tax_inclusive: false,
     auto_round_off: false,
@@ -128,6 +144,16 @@ export default function BillingPage() {
     notes: '',
     items: [],
   });
+
+  useEffect(() => {
+    if (!savedInvoiceRef.current) {
+      invoiceKeyRef.current = null;
+    }
+  }, [form, walkInCustomer]);
+
+  useEffect(() => {
+    paymentKeyRef.current = null;
+  }, [paymentMethod, amountReceived]);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -144,6 +170,7 @@ export default function BillingPage() {
 
       if (draftId) {
         const d = await fetchInvoiceDetail(draftId);
+        setWalkInCustomer(!d.customer_id);
         setForm({
           customer_id: d.customer_id ? String(d.customer_id) : '',
           invoice_date: d.invoice_date,
@@ -166,6 +193,7 @@ export default function BillingPage() {
         });
       } else {
         if (customerIdParam && custList.some((c) => String(c.id) === String(customerIdParam))) {
+          setWalkInCustomer(false);
           setForm((prev) => ({ ...prev, customer_id: String(customerIdParam) }));
         }
         if (prodList.length > 0) {
@@ -213,65 +241,246 @@ export default function BillingPage() {
     return () => document.removeEventListener('mousedown', handleOutside);
   }, []);
 
+  const [barcodeScanInput, setBarcodeScanInput] = useState('');
+  const [barcodeScanning, setBarcodeScanning] = useState(false);
+  const [scanStatus, setScanStatus] = useState(null);
+  const barcodeInputRef = useRef(null);
+  const barcodeScanLockRef = useRef(false);
+  const lastScanRef = useRef({ code: '', time: 0 });
+  const wedgeBufferRef = useRef('');
+  const lastKeyTimeRef = useRef(0);
+  const formRef = useRef(form);
+  formRef.current = form;
+
+  const processBarcodeScan = useCallback(async (rawCode) => {
+    const code = String(rawCode || '').trim();
+    if (!code || barcodeScanLockRef.current) return;
+
+    const now = Date.now();
+    if (lastScanRef.current.code === code && now - lastScanRef.current.time < 350) {
+      return;
+    }
+
+    barcodeScanLockRef.current = true;
+    setBarcodeScanning(true);
+    setScanStatus(null);
+    try {
+      const v = await lookupVariantByBarcode(code);
+      if (!v.product_is_active || !v.is_active) {
+        const msg = `${v.product_name} (${v.size} / ${v.colour}) is disabled.`;
+        setScanStatus({ type: 'error', text: msg });
+        addToast({ title: 'Inactive variant', description: msg, variant: 'warning' });
+        return;
+      }
+      if (Number(v.current_stock) <= 0) {
+        const msg = `${v.product_name} (${v.size} / ${v.colour}) is out of stock (0 available).`;
+        setScanStatus({ type: 'error', text: msg });
+        addToast({ title: 'Out of stock', description: msg, variant: 'warning' });
+        return;
+      }
+
+      const currentItems = formRef.current?.items || [];
+      const incoming = {
+        product_id: String(v.product_id),
+        variant_id: String(v.variant_id),
+        quantity: '1',
+        unit_price: String(v.selling_price),
+        discount_percent: '0.00',
+        gst_rate: String(v.gst_rate ?? 0),
+        tax_type: v.tax_type || 'taxable',
+      };
+      const outcome = mergeOrAddBillingItem(currentItems, incoming, Number(v.current_stock));
+      if (!outcome.ok) {
+        const blockedMsg = `Only ${v.current_stock} pcs available for ${v.product_name} (${v.size} / ${v.colour}).`;
+        setScanStatus({ type: 'error', text: blockedMsg });
+        addToast({ title: 'Insufficient stock', description: blockedMsg, variant: 'warning' });
+        return;
+      }
+
+      setForm((prev) => {
+        const res = mergeOrAddBillingItem(prev.items, incoming, Number(v.current_stock));
+        return res.ok ? { ...prev, items: res.items } : prev;
+      });
+
+      lastScanRef.current = { code, time: Date.now() };
+      setBarcodeScanInput('');
+      const okText = `${v.product_name} · Size ${v.size} · ${v.colour} (Qty: ${outcome.quantity})`;
+      setScanStatus({ type: 'success', text: okText });
+      addToast({
+        title: outcome.pricingConflict ? 'Added as separate row (different price)' : 'Added via barcode',
+        description: okText,
+        variant: outcome.pricingConflict ? 'info' : 'success',
+      });
+    } catch (err) {
+      const msg = normalizeApiError(err).message;
+      setScanStatus({ type: 'error', text: msg });
+      addToast({ title: 'Barcode not found', description: msg, variant: 'error' });
+    } finally {
+      barcodeScanLockRef.current = false;
+      setBarcodeScanning(false);
+      setBarcodeScanInput('');
+      requestAnimationFrame(() => {
+        barcodeInputRef.current?.focus();
+      });
+    }
+  }, [addToast]);
+
+  const handleBarcodeScan = (e) => {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    e.stopPropagation();
+    const scannedValue = e.currentTarget?.value ?? barcodeScanInput;
+    processBarcodeScan(scannedValue);
+  };
+
+  // Auto-focus barcode input once Billing page finishes loading
+  useEffect(() => {
+    if (!loading) {
+      requestAnimationFrame(() => {
+        barcodeInputRef.current?.focus();
+      });
+    }
+  }, [loading]);
+
+  // Global USB HID / Bluetooth keyboard-wedge listener when focus is outside normal inputs
+  useEffect(() => {
+    const onGlobalKeyDown = (e) => {
+      if (e.ctrlKey || e.altKey || e.metaKey) return;
+      const active = document.activeElement;
+      const tag = active?.tagName?.toUpperCase();
+      if (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        active?.isContentEditable ||
+        document.querySelector('[role="dialog"]')
+      ) {
+        return;
+      }
+
+      const now = Date.now();
+      if (now - lastKeyTimeRef.current > 100) {
+        wedgeBufferRef.current = '';
+      }
+      lastKeyTimeRef.current = now;
+
+      if (e.key === 'Enter') {
+        const buf = wedgeBufferRef.current.trim();
+        wedgeBufferRef.current = '';
+        if (buf.length >= 4) {
+          e.preventDefault();
+          processBarcodeScan(buf);
+        }
+        return;
+      }
+
+      if (e.key.length === 1) {
+        wedgeBufferRef.current += e.key;
+      }
+    };
+
+    window.addEventListener('keydown', onGlobalKeyDown);
+    return () => window.removeEventListener('keydown', onGlobalKeyDown);
+  }, [processBarcodeScan]);
+
   const addItemRow = () => {
-    if (products.length === 0) return;
-    const first = products[0];
-    const firstVars = first.variants || [];
-    const firstVar = firstVars.find((v) => Number(v.current_stock) > 0) || firstVars[0];
     setForm((prev) => ({
       ...prev,
       items: [
         ...prev.items,
         {
-          product_id: String(first.id),
-          variant_id: firstVar ? String(firstVar.id) : '',
+          product_id: '',
+          variant_id: '',
           quantity: '1',
-          unit_price: String(firstVar?.selling_price ?? first.selling_price),
+          unit_price: '0.00',
           discount_percent: '0.00',
-          gst_rate: String(first.gst_rate),
-          tax_type: first.tax_type || 'taxable',
+          gst_rate: '0',
+          tax_type: 'taxable',
         },
       ],
     }));
+    requestAnimationFrame(() => {
+      if (itemsScrollRef.current) {
+        itemsScrollRef.current.scrollTo({
+          top: itemsScrollRef.current.scrollHeight,
+          behavior: 'smooth',
+        });
+      }
+    });
+  };
+
+  const applyMergedSelection = (idx, updatedRow, prod, selVar) => {
+    const availStock = selVar ? Number(selVar.current_stock) : Number(prod?.current_stock || 0);
+    const previewOutcome = mergeRowOnVariantSelection(formRef.current?.items || [], idx, updatedRow, availStock);
+    if (!previewOutcome.ok) {
+      addToast({
+        title: 'Insufficient stock',
+        description: `Only ${availStock} pcs available for ${prod?.name || 'item'}${selVar ? ` (${selVar.size} / ${selVar.colour})` : ''}.`,
+        variant: 'warning',
+      });
+      return;
+    }
+    setForm((prev) => {
+      const outcome = mergeRowOnVariantSelection(prev.items, idx, updatedRow, availStock);
+      return outcome.ok ? { ...prev, items: outcome.items } : prev;
+    });
+    if (previewOutcome.merged) {
+      addToast({
+        title: 'Merged duplicate variant',
+        description: `${prod?.name || 'Item'}${selVar ? ` (${selVar.size} / ${selVar.colour})` : ''} combined to Qty: ${previewOutcome.quantity}.`,
+        variant: 'info',
+      });
+    } else if (previewOutcome.pricingConflict) {
+      addToast({
+        title: 'Kept as separate row',
+        description: 'Same variant has a different unit price or discount.',
+        variant: 'info',
+      });
+    }
   };
 
   const handleProductChange = (idx, productId) => {
     const prod = products.find((p) => String(p.id) === String(productId));
     const vars = prod?.variants || [];
     const bestVar = vars.find((v) => Number(v.current_stock) > 0) || vars[0];
-    setForm((prev) => {
-      const next = [...prev.items];
-      next[idx] = {
-        ...next[idx],
-        product_id: productId,
-        variant_id: bestVar ? String(bestVar.id) : '',
-        unit_price: prod ? String(bestVar?.selling_price ?? prod.selling_price) : next[idx].unit_price,
-        gst_rate: prod ? String(prod.gst_rate) : next[idx].gst_rate,
-        tax_type: prod ? prod.tax_type : 'taxable',
-      };
-      return { ...prev, items: next };
-    });
+    const currentRow = formRef.current?.items?.[idx] || {};
+    const updatedRow = {
+      ...currentRow,
+      product_id: productId,
+      variant_id: bestVar ? String(bestVar.id) : '',
+      unit_price: prod ? String(bestVar?.selling_price ?? prod.selling_price) : currentRow.unit_price,
+      gst_rate: prod ? String(prod.gst_rate) : currentRow.gst_rate,
+      tax_type: prod ? prod.tax_type : 'taxable',
+    };
+    applyMergedSelection(idx, updatedRow, prod, bestVar);
   };
 
   const handleFieldChange = (idx, field, value) => {
+    if (field === 'variant_id') {
+      const currentRow = formRef.current?.items?.[idx] || {};
+      const prod = products.find((p) => String(p.id) === String(currentRow.product_id));
+      const selVar = (prod?.variants || []).find((v) => String(v.id) === String(value));
+      const updatedRow = {
+        ...currentRow,
+        variant_id: value,
+        unit_price: prod ? String(selVar?.selling_price ?? prod.selling_price) : currentRow.unit_price,
+      };
+      applyMergedSelection(idx, updatedRow, prod, selVar);
+      return;
+    }
+
     setForm((prev) => {
       const next = [...prev.items];
-      const updated = { ...next[idx], [field]: value };
-      if (field === 'variant_id') {
-        const prod = products.find((p) => String(p.id) === String(updated.product_id));
-        const selVar = (prod?.variants || []).find((v) => String(v.id) === String(value));
-        if (prod) {
-          updated.unit_price = String(selVar?.selling_price ?? prod.selling_price);
-        }
-      }
-      next[idx] = updated;
+      next[idx] = { ...next[idx], [field]: value };
       return { ...prev, items: next };
     });
   };
 
-  const handleSubmit = async (targetStatus) => {
-    if (!form.customer_id) {
-      setSubmitError('Please select a customer.');
+  const handleSubmit = async (targetStatus, shouldPrint = false) => {
+    if (submitLockRef.current) return;
+
+    if (!walkInCustomer && !form.customer_id) {
+      setSubmitError('Please select a customer or choose Walk-in Customer (Direct Bill).');
       return;
     }
     if (!isNotFutureDate(form.invoice_date)) {
@@ -314,11 +523,22 @@ export default function BillingPage() {
       }
     }
 
+    const receivedNum = Number(amountReceived || 0);
+    if (amountReceived !== '' && (!Number.isFinite(receivedNum) || receivedNum < 0)) {
+      setSubmitError('Amount received must be 0 or greater.');
+      return;
+    }
+    if (targetStatus === 'finalized' && receivedNum > preview.grandTotal + 0.005) {
+      setSubmitError('Amount received cannot exceed the Grand Total.');
+      return;
+    }
+
+    submitLockRef.current = true;
     setSaving(true);
     setSubmitError('');
 
     const payload = {
-      customer_id: form.customer_id ? Number(form.customer_id) : null,
+      customer_id: walkInCustomer || !form.customer_id ? null : Number(form.customer_id),
       invoice_date: form.invoice_date,
       due_date: form.due_date || null,
       supply_type: form.supply_type,
@@ -326,7 +546,7 @@ export default function BillingPage() {
       auto_round_off: form.auto_round_off,
       discount_type: form.discount_type,
       discount_value: Number(form.discount_value || 0).toFixed(2),
-      status: targetStatus,
+      status: draftId ? 'draft' : targetStatus,
       notes: form.notes || null,
       items: form.items.map((it) => ({
         product_id: Number(it.product_id),
@@ -339,26 +559,109 @@ export default function BillingPage() {
     };
 
     try {
+      // If this invoice was already created/finalized in this session (e.g. Print failed and user retried), reuse it
+      if (savedInvoiceRef.current?.id) {
+        if (shouldPrint) {
+          const printRes = await printInvoiceDocument(savedInvoiceRef.current.id);
+          if (printRes && printRes.success === false && printRes.error) {
+            addToast({ title: 'Print notice', description: printRes.error, variant: 'warning' });
+            return;
+          }
+        }
+        navigate('/invoices');
+        return;
+      }
+
+      let savedInvoiceId = draftId ? Number(draftId) : null;
+      let savedTotal = preview.grandTotal;
+      let recoveredNotice = '';
+
       if (draftId) {
-        await updateInvoiceDraft(draftId, payload);
-        addToast({ title: 'Draft invoice updated', variant: 'success' });
+        const updRes = await updateInvoiceDraft(draftId, payload);
+        savedInvoiceId = Number(updRes?.data?.id || draftId);
+        if (targetStatus === 'finalized') {
+          const { result: finRes, replayed, recoveredMessage } = await executeIdempotentRequest({
+            keyRef: invoiceKeyRef,
+            prefix: 'inv_fin',
+            fn: (key) => finalizeInvoice(savedInvoiceId, key),
+            alreadyCommittedMessage: 'This invoice has already been finalized.',
+          });
+          savedTotal = Number(finRes?.data?.total_amount ?? savedTotal);
+          if (replayed && recoveredMessage) recoveredNotice = recoveredMessage;
+          addToast({
+            title: recoveredNotice || 'Draft finalized and inventory deducted',
+            variant: 'success',
+          });
+          window.dispatchEvent(new Event('inventory-updated'));
+        } else {
+          addToast({ title: 'Draft invoice updated', variant: 'success' });
+        }
       } else {
-        await createInvoice(payload);
+        const { result: createRes, replayed, recoveredMessage } = await executeIdempotentRequest({
+          keyRef: invoiceKeyRef,
+          prefix: 'inv',
+          fn: (key) => createInvoice(payload, key),
+          alreadyCommittedMessage: 'This invoice has already been created.',
+        });
+        savedInvoiceId = Number(createRes?.data?.id);
+        savedTotal = Number(createRes?.data?.total_amount ?? savedTotal);
+        if (replayed && recoveredMessage) recoveredNotice = recoveredMessage;
         addToast({
           title:
-            targetStatus === 'draft'
+            recoveredNotice ||
+            (targetStatus === 'draft'
               ? 'Draft invoice saved'
-              : 'Invoice finalized and inventory deducted',
+              : 'Invoice finalized and inventory deducted'),
           variant: 'success',
         });
         if (targetStatus === 'finalized') {
           window.dispatchEvent(new Event('inventory-updated'));
         }
       }
+
+      if (savedInvoiceId && targetStatus === 'finalized') {
+        savedInvoiceRef.current = { id: savedInvoiceId, total: savedTotal };
+      }
+
+      if (targetStatus === 'finalized' && savedInvoiceId && receivedNum > 0) {
+        const cappedAmount = Math.min(receivedNum, savedTotal);
+        if (cappedAmount > 0) {
+          await executeIdempotentRequest({
+            keyRef: paymentKeyRef,
+            prefix: 'pay',
+            fn: (key) =>
+              recordCustomerPayment(
+                {
+                  invoice_id: savedInvoiceId,
+                  payment_date: form.invoice_date,
+                  amount: cappedAmount.toFixed(2),
+                  payment_method: paymentMethod,
+                  notes: 'Recorded at billing',
+                },
+                key
+              ),
+            alreadyCommittedMessage: 'This payment was already recorded.',
+          });
+        }
+      }
+
+      if (shouldPrint && savedInvoiceId) {
+        const printRes = await printInvoiceDocument(savedInvoiceId);
+        if (printRes && printRes.success === false && printRes.error) {
+          addToast({
+            title: 'Print notice — invoice was saved',
+            description: `${printRes.error} Click Print Bill again to retry printing without creating a duplicate invoice.`,
+            variant: 'warning',
+          });
+          return;
+        }
+      }
+
       navigate('/invoices');
     } catch (err) {
       setSubmitError(normalizeApiError(err).message);
     } finally {
+      submitLockRef.current = false;
       setSaving(false);
     }
   };
@@ -386,6 +689,12 @@ export default function BillingPage() {
     form.discount_value,
     form.auto_round_off
   );
+
+  useEffect(() => {
+    if (!amountReceivedOverridden) {
+      setAmountReceived(preview.grandTotal > 0 ? preview.grandTotal.toFixed(2) : '0.00');
+    }
+  }, [preview.grandTotal, amountReceivedOverridden]);
 
   if (loading) {
     return (
@@ -450,9 +759,43 @@ export default function BillingPage() {
             <CardContent className="space-y-4">
               <div className="grid gap-4 sm:grid-cols-3">
                 <div ref={customerBoxRef} className="relative space-y-1.5">
-                  <label className="block text-xs font-semibold text-[var(--text-primary)]/90">
-                    Customer <span className="text-rose-500">*</span>
-                  </label>
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="block text-xs font-semibold text-[var(--text-primary)]/90">
+                      Customer {!walkInCustomer && <span className="text-rose-500">*</span>}
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = !walkInCustomer;
+                        setWalkInCustomer(next);
+                        if (next) {
+                          setForm((f) => ({ ...f, customer_id: '' }));
+                          setCustomerSearch('');
+                          setCustomerDropdownOpen(false);
+                        }
+                      }}
+                      className={`rounded px-2 py-0.5 text-[11px] font-semibold transition-colors ${
+                        walkInCustomer
+                          ? 'bg-[var(--accent)] text-white'
+                          : 'bg-[var(--bg-subtle)] text-[var(--accent-text)] hover:bg-[var(--bg-hover)]'
+                      }`}
+                    >
+                      {walkInCustomer ? 'Walk-in Active' : 'Walk-in / Direct Bill'}
+                    </button>
+                  </div>
+                  {walkInCustomer ? (
+                    <div className="flex h-9 items-center justify-between rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)]/60 px-3 text-xs font-medium text-[var(--text-primary)]">
+                      <span>Walk-in Customer (Direct Bill)</span>
+                      <button
+                        type="button"
+                        onClick={() => setWalkInCustomer(false)}
+                        className="text-[11px] font-semibold text-[var(--accent-text)] hover:underline"
+                      >
+                        Select Customer
+                      </button>
+                    </div>
+                  ) : (
+                  <>
                   <div className="relative flex items-center">
                     <Search className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-[var(--text-muted)]" />
                     <input
@@ -490,7 +833,9 @@ export default function BillingPage() {
                       </button>
                     )}
                   </div>
-                  {customerDropdownOpen && (
+                  </>
+                  )}
+                  {!walkInCustomer && customerDropdownOpen && (
                     <div className="absolute left-0 right-0 top-full z-30 mt-1 max-h-60 overflow-auto rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] py-1 shadow-lg">
                       {filteredCustomers.map((c) => (
                         <button
@@ -602,25 +947,53 @@ export default function BillingPage() {
 
           {/* Line Items */}
           <Card>
-            <CardHeader>
+            <CardHeader className="sticky top-0 z-20 flex-wrap items-center justify-between gap-2 rounded-t-xl bg-[var(--bg-surface)]">
               <CardTitle>Invoice Items</CardTitle>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={addItemRow}
-                disabled={products.length === 0}
-              >
-                <Plus className="h-3.5 w-3.5" />
-                Add Item
-              </Button>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  ref={barcodeInputRef}
+                  type="text"
+                  value={barcodeScanInput}
+                  readOnly={barcodeScanning}
+                  onChange={(e) => setBarcodeScanInput(e.target.value)}
+                  onKeyDown={handleBarcodeScan}
+                  aria-label="Barcode scanner input"
+                  placeholder="Scan barcode or enter ID (e.g. BC000001) + Enter"
+                  className="h-8 w-56 sm:w-64 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+                />
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={addItemRow}
+                  disabled={products.length === 0}
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  Add Product
+                </Button>
+              </div>
             </CardHeader>
             <CardContent className="space-y-3">
+              {scanStatus && (
+                <div
+                  className={`rounded-md border px-3 py-1.5 text-xs ${
+                    scanStatus.type === 'error'
+                      ? 'border-rose-300 bg-rose-50 text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300'
+                      : 'border-emerald-300 bg-emerald-50 text-emerald-700 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300'
+                  }`}
+                >
+                  {scanStatus.text}
+                </div>
+              )}
               {form.items.length === 0 ? (
                 <p className="py-6 text-center text-xs text-[var(--text-muted)]">
                   No active products available or added.
                 </p>
               ) : (
-                form.items.map((item, idx) => {
+                <div
+                  ref={itemsScrollRef}
+                  className="max-h-[58vh] space-y-3 overflow-y-auto pr-1 pb-2"
+                >
+                  {form.items.map((item, idx) => {
                   const prod = products.find((p) => String(p.id) === String(item.product_id));
                   const vars = prod?.variants || [];
                   const selVar = vars.find((v) => String(v.id) === String(item.variant_id)) || vars[0];
@@ -731,7 +1104,8 @@ export default function BillingPage() {
                       </div>
                     </div>
                   );
-                })
+                })}
+                </div>
               )}
             </CardContent>
           </Card>
@@ -799,23 +1173,129 @@ export default function BillingPage() {
                   <span className="text-[var(--text-muted)]">Round Off</span>
                   <span>{formatCurrency(preview.roundOff)}</span>
                 </div>
-                <div className="flex justify-between border-t border-[var(--border-color)] pt-2 text-sm font-semibold text-[var(--text-primary)]">
+                <div className="flex justify-between border-t border-[var(--border-color)] pt-2 text-base font-bold text-[var(--text-primary)]">
                   <span>Grand Total</span>
-                  <span>{formatCurrency(preview.grandTotal)}</span>
+                  <span className="tabular-nums">{formatCurrency(preview.grandTotal)}</span>
+                </div>
+              </div>
+
+              {/* Payment & Quick Actions */}
+              <div className="space-y-3 border-t border-[var(--border-color)] pt-3">
+                <div className="grid grid-cols-2 gap-2.5">
+                  <Select
+                    label="Payment Method"
+                    value={paymentMethod}
+                    onChange={(e) => setPaymentMethod(e.target.value)}
+                    options={[
+                      { value: 'cash', label: 'Cash' },
+                      { value: 'upi', label: 'UPI' },
+                      { value: 'card', label: 'Card' },
+                      { value: 'bank_transfer', label: 'Bank Transfer' },
+                      { value: 'cheque', label: 'Cheque' },
+                    ]}
+                  />
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <label className="block text-xs font-semibold text-[var(--text-primary)]/90">
+                        Received (₹)
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAmountReceivedOverridden(false);
+                          setAmountReceived(preview.grandTotal.toFixed(2));
+                        }}
+                        className="text-[11px] font-semibold text-[var(--accent-text)] hover:underline"
+                      >
+                        {amountReceivedOverridden ? 'Reset Full' : 'Full'}
+                      </button>
+                    </div>
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      placeholder="0.00"
+                      value={amountReceived}
+                      onChange={(e) => {
+                        setAmountReceivedOverridden(true);
+                        setAmountReceived(e.target.value);
+                      }}
+                      className="h-9 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 text-right text-sm tabular-nums text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none focus:ring-2 focus:ring-[var(--accent)]/30"
+                    />
+                  </div>
+                </div>
+                <div className="flex items-center justify-between text-xs">
+                  <span className="text-[var(--text-muted)]">Balance Due</span>
+                  <span className="font-semibold tabular-nums text-[var(--text-primary)]">
+                    {formatCurrency(Math.max(0, preview.grandTotal - Number(amountReceived || 0)))}
+                  </span>
+                </div>
+
+                <div className="grid gap-2 pt-1">
+                  <Button
+                    type="button"
+                    size="md"
+                    className="w-full"
+                    loading={saving}
+                    onClick={() => handleSubmit('finalized', true)}
+                  >
+                    <Printer className="h-4 w-4" />
+                    Print Bill
+                  </Button>
+                  <div className="grid grid-cols-2 gap-2">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      loading={saving}
+                      onClick={() => handleSubmit('finalized', false)}
+                    >
+                      <Receipt className="h-3.5 w-3.5" />
+                      {draftId ? 'Finalize' : 'Create Invoice'}
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      loading={saving}
+                      onClick={() => handleSubmit('draft', false)}
+                    >
+                      Save Draft
+                    </Button>
+                  </div>
                 </div>
               </div>
 
               <Textarea
                 label="Invoice Notes"
-                rows={3}
+                rows={2}
                 value={form.notes}
                 onChange={(e) => setForm((f) => ({ ...f, notes: e.target.value }))}
                 placeholder="Optional customer notes"
               />
+
+              <div className="border-t border-[var(--border-color)] pt-3">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="w-full"
+                  onClick={() => setSalesReturnOpen(true)}
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  Sales Return
+                </Button>
+              </div>
             </CardContent>
           </Card>
         </div>
       </div>
+
+      <BillingSalesReturnModal
+        open={salesReturnOpen}
+        onClose={() => setSalesReturnOpen(false)}
+        onSuccess={() => loadData()}
+      />
     </div>
   );
 }

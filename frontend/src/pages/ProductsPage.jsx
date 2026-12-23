@@ -3,7 +3,8 @@ import { useLocation, useNavigate } from 'react-router-dom';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
-import { ChevronDown, ChevronUp, Copy, Eye, ImagePlus, Info, Package, Pencil, Plus, RotateCcw, Sparkles, Trash2, X } from 'lucide-react';
+import { ChevronDown, ChevronUp, Copy, Eye, ImagePlus, Info, Package, Pencil, Plus, Printer, RotateCcw, Sparkles, Trash2, X } from 'lucide-react';
+import { BarcodeLabelModal } from '../components/BarcodeLabelModal';
 import {
   Badge,
   Button,
@@ -45,6 +46,7 @@ import {
   uploadProductImage,
 } from '../services/inventoryService';
 import { normalizeApiError } from '../services/api';
+import { executeIdempotentRequest } from '../utils/idempotency';
 import { useToastStore } from '../stores/toastStore';
 import { formatCurrency, formatDateTime, formatQuantity } from '../utils/formatters';
 
@@ -55,7 +57,7 @@ const productSchema = z.object({
   description: z.string().max(2000).optional().or(z.literal('')),
   hsn_code: z.string().trim().max(20).optional().or(z.literal('')),
   category_id: z.coerce.number().int().positive('Category is required'),
-  unit_id: z.coerce.number().int().positive('Unit is required'),
+  unit_id: z.coerce.number().int().optional(),
   cost_price: z.coerce.number().min(0, 'Purchase price cannot be negative'),
   profit_percent: z.coerce
     .number()
@@ -122,11 +124,16 @@ export default function ProductsPage() {
   const [formOpen, setFormOpen] = useState(false);
   const [editingProduct, setEditingProduct] = useState(null);
   const [formError, setFormError] = useState('');
+  const productSubmitLockRef = useRef(false);
+  const productKeyRef = useRef(null);
   const [selectedSizes, setSelectedSizes] = useState(['36', '38', '40']);
   const [selectedColours, setSelectedColours] = useState(['Black', 'Pink', 'Blue']);
   const [variantQtyMap, setVariantQtyMap] = useState({});
   const [variantPriceMap, setVariantPriceMap] = useState({});
   const [varyPriceByVariant, setVaryPriceByVariant] = useState(false);
+  const [priceJumpEnabled, setPriceJumpEnabled] = useState(false);
+  const [priceJumpBasePrice, setPriceJumpBasePrice] = useState('');
+  const [priceJumpStep, setPriceJumpStep] = useState('40');
   const [existingVariantMap, setExistingVariantMap] = useState({});
   const [isSellingOverridden, setIsSellingOverridden] = useState(false);
   const [variantPriceEditorOpen, setVariantPriceEditorOpen] = useState(false);
@@ -155,6 +162,7 @@ export default function ProductsPage() {
   const [deleteConfirmName, setDeleteConfirmName] = useState('');
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState('');
+  const [a4SheetOpen, setA4SheetOpen] = useState(false);
 
   const toggleExpandProduct = (productId) => {
     setExpandedProductIds((prev) => ({ ...prev, [productId]: !prev[productId] }));
@@ -255,11 +263,22 @@ export default function ProductsPage() {
     setEditingProduct(null);
     setFormError('');
     resetImageState();
-    setSelectedSizes(['36', '38', '40']);
-    setSelectedColours(['Black', 'Pink', 'Blue']);
-    setVariantQtyMap({});
+    const initSizes = ['36', '38', '40'];
+    const initColours = ['Black', 'Pink', 'Blue'];
+    const initQtyMap = {};
+    for (const sz of initSizes) {
+      for (const col of initColours) {
+        initQtyMap[`${sz}||${col}`] = '1';
+      }
+    }
+    setSelectedSizes(initSizes);
+    setSelectedColours(initColours);
+    setVariantQtyMap(initQtyMap);
     setVariantPriceMap({});
     setVaryPriceByVariant(false);
+    setPriceJumpEnabled(false);
+    setPriceJumpBasePrice('');
+    setPriceJumpStep('40');
     setExistingVariantMap({});
     setIsSellingOverridden(false);
     setVariantPriceEditorOpen(false);
@@ -319,11 +338,23 @@ export default function ProductsPage() {
       };
       exMap[k] = v;
     });
-    setSelectedSizes(sizes);
+    const jumpEnabled = Boolean(product.price_jump_enabled);
+    setSelectedSizes([...sizes].sort((a, b) => Number(a) - Number(b)));
     setSelectedColours(colours);
     setVariantQtyMap(qtyMap);
     setVariantPriceMap(priceMap);
-    setVaryPriceByVariant(hasCustomPrice);
+    setVaryPriceByVariant(hasCustomPrice || jumpEnabled);
+    setPriceJumpEnabled(jumpEnabled);
+    setPriceJumpBasePrice(
+      product.price_jump_base_price !== null && product.price_jump_base_price !== undefined
+        ? String(product.price_jump_base_price)
+        : String(product.selling_price ?? '')
+    );
+    setPriceJumpStep(
+      product.price_jump_step !== null && product.price_jump_step !== undefined
+        ? String(product.price_jump_step)
+        : '40'
+    );
     setExistingVariantMap(exMap);
     setIsSellingOverridden(Boolean(product.is_selling_price_overridden));
     setVariantPriceEditorOpen(false);
@@ -335,7 +366,7 @@ export default function ProductsPage() {
       description: product.description || '',
       hsn_code: product.hsn_code || '',
       category_id: apparelCat ? apparelCat.id : product.category_id,
-      unit_id: product.unit_id,
+      unit_id: (units.find((u) => String(u.short_name).toLowerCase() === 'pcs') || units[0])?.id || product.unit_id,
       cost_price: Number(product.cost_price),
       profit_percent: Number(product.profit_percent ?? 7),
       selling_price: Number(product.selling_price),
@@ -438,18 +469,114 @@ export default function ProductsPage() {
   };
 
   const toggleSize = (sz) => {
-    setSelectedSizes((prev) =>
-      prev.includes(sz)
-        ? prev.filter((x) => x !== sz)
-        : [...prev, sz].sort((a, b) => Number(a) - Number(b))
-    );
+    if (selectedSizes.includes(sz)) {
+      const hasEditedNew = selectedColours.some((col) => {
+        const key = `${sz}||${col}`;
+        if (existingVariantMap[key]) return false;
+        const q = String(variantQtyMap[key] ?? '').trim();
+        const vp = variantPriceMap[key] || {};
+        const hasCustom =
+          (vp.cost_price !== undefined && String(vp.cost_price).trim() !== '') ||
+          (vp.selling_price !== undefined && String(vp.selling_price).trim() !== '');
+        return (q !== '' && q !== '1') || hasCustom;
+      });
+      if (hasEditedNew && !window.confirm(`Remove Size ${sz} and discard its entered quantities/prices?`)) {
+        return;
+      }
+      setSelectedSizes((prev) => prev.filter((x) => x !== sz));
+      setVariantQtyMap((prev) => {
+        const next = { ...prev };
+        for (const col of selectedColours) {
+          if (!existingVariantMap[`${sz}||${col}`]) delete next[`${sz}||${col}`];
+        }
+        return next;
+      });
+      return;
+    }
+
+    setSelectedSizes((prev) => [...prev, sz].sort((a, b) => Number(a) - Number(b)));
+    setVariantQtyMap((prev) => {
+      const next = { ...prev };
+      for (const col of selectedColours) {
+        const key = `${sz}||${col}`;
+        if (!existingVariantMap[key] && next[key] === undefined) {
+          next[key] = '1';
+        }
+      }
+      return next;
+    });
   };
 
   const toggleColour = (col) => {
-    setSelectedColours((prev) =>
-      prev.includes(col) ? prev.filter((x) => x !== col) : [...prev, col]
-    );
+    if (selectedColours.includes(col)) {
+      const hasEditedNew = selectedSizes.some((sz) => {
+        const key = `${sz}||${col}`;
+        if (existingVariantMap[key]) return false;
+        const q = String(variantQtyMap[key] ?? '').trim();
+        const vp = variantPriceMap[key] || {};
+        const hasCustom =
+          (vp.cost_price !== undefined && String(vp.cost_price).trim() !== '') ||
+          (vp.selling_price !== undefined && String(vp.selling_price).trim() !== '');
+        return (q !== '' && q !== '1') || hasCustom;
+      });
+      if (hasEditedNew && !window.confirm(`Remove colour ${col} and discard its entered quantities/prices?`)) {
+        return;
+      }
+      setSelectedColours((prev) => prev.filter((x) => x !== col));
+      setVariantQtyMap((prev) => {
+        const next = { ...prev };
+        for (const sz of selectedSizes) {
+          if (!existingVariantMap[`${sz}||${col}`]) delete next[`${sz}||${col}`];
+        }
+        return next;
+      });
+      return;
+    }
+
+    setSelectedColours((prev) => [...prev, col]);
+    setVariantQtyMap((prev) => {
+      const next = { ...prev };
+      for (const sz of selectedSizes) {
+        const key = `${sz}||${col}`;
+        if (!existingVariantMap[key] && next[key] === undefined) {
+          next[key] = '1';
+        }
+      }
+      return next;
+    });
   };
+
+  const orderedSelectedSizes = useMemo(
+    () => [...selectedSizes].sort((a, b) => Number(a) - Number(b)),
+    [selectedSizes]
+  );
+
+  const priceJumpPreview = useMemo(() => {
+    const baseVal = priceJumpBasePrice !== '' ? Number(priceJumpBasePrice) : Number(baseSellingPrice || 0);
+    const stepVal = priceJumpStep !== '' ? Number(priceJumpStep) : 40;
+    const basePaise = Number.isFinite(baseVal) && baseVal >= 0 ? Math.round(baseVal * 100) : 0;
+    const stepPaise = Number.isFinite(stepVal) && stepVal >= 0 ? Math.round(stepVal * 100) : 0;
+    const lowestSizeNum = orderedSelectedSizes.length > 0 ? Number(orderedSelectedSizes[0]) : NaN;
+    return orderedSelectedSizes.map((sz, idx) => {
+      const numSz = Number(sz);
+      const stepIndex = Number.isFinite(numSz) && Number.isFinite(lowestSizeNum)
+        ? Math.max(0, Math.round((numSz - lowestSizeNum) / 2))
+        : idx;
+      return {
+        size: sz,
+        stepIndex,
+        sellingPrice: ((basePaise + stepIndex * stepPaise) / 100).toFixed(2),
+      };
+    });
+  }, [orderedSelectedSizes, priceJumpBasePrice, priceJumpStep, baseSellingPrice]);
+
+  const priceJumpBySize = useMemo(() => {
+    const map = new Map();
+    for (const row of priceJumpPreview) {
+      map.set(row.size, row.sellingPrice);
+    }
+    return map;
+  }, [priceJumpPreview]);
 
   const matrixTotal = useMemo(() => {
     let sum = 0;
@@ -479,10 +606,16 @@ export default function ProductsPage() {
             varyPriceByVariant && vp.cost_price !== undefined && String(vp.cost_price).trim() !== ''
               ? Math.max(0, Number(vp.cost_price) || 0)
               : defCost;
-          const unitSell =
-            varyPriceByVariant && vp.selling_price !== undefined && String(vp.selling_price).trim() !== ''
-              ? Math.max(0, Number(vp.selling_price) || 0)
-              : defSell;
+          let unitSell = defSell;
+          if (varyPriceByVariant || priceJumpEnabled) {
+            if (vp.is_selling_price_overridden && vp.selling_price !== undefined && String(vp.selling_price).trim() !== '') {
+              unitSell = Math.max(0, Number(vp.selling_price) || 0);
+            } else if (priceJumpEnabled && priceJumpBySize.has(sz)) {
+              unitSell = Math.max(0, Number(priceJumpBySize.get(sz)) || 0);
+            } else if (varyPriceByVariant && vp.selling_price !== undefined && String(vp.selling_price).trim() !== '') {
+              unitSell = Math.max(0, Number(vp.selling_price) || 0);
+            }
+          }
           purchasePaise += qty * Math.round(unitCost * 100);
           sellingPaise += qty * Math.round(unitSell * 100);
         }
@@ -509,6 +642,8 @@ export default function ProductsPage() {
     variantQtyMap,
     variantPriceMap,
     varyPriceByVariant,
+    priceJumpEnabled,
+    priceJumpBySize,
     baseCostPrice,
     baseSellingPrice,
     baseOpeningStock,
@@ -562,9 +697,25 @@ export default function ProductsPage() {
       delete payload.opening_stock;
     }
 
+    if (priceJumpEnabled) {
+      const jpBase = priceJumpBasePrice !== '' ? Number(priceJumpBasePrice) : Number(values.selling_price);
+      const jpStep = priceJumpStep !== '' ? Number(priceJumpStep) : 40;
+      if (!Number.isFinite(jpBase) || jpBase < 0 || !Number.isFinite(jpStep) || jpStep < 0) {
+        setFormError('Price jumping base price and increment must be valid non-negative numbers.');
+        return;
+      }
+      payload.price_jump_enabled = true;
+      payload.price_jump_base_price = jpBase.toFixed(2);
+      payload.price_jump_step = jpStep.toFixed(2);
+    } else {
+      payload.price_jump_enabled = false;
+      payload.price_jump_base_price = priceJumpBasePrice !== '' ? Number(priceJumpBasePrice).toFixed(2) : null;
+      payload.price_jump_step = priceJumpStep !== '' ? Number(priceJumpStep).toFixed(2) : null;
+    }
+
     if (selectedSizes.length > 0 && selectedColours.length > 0) {
       const variants = [];
-      for (const size of selectedSizes) {
+      for (const size of orderedSelectedSizes) {
         for (const colour of selectedColours) {
           const key = `${size}||${colour}`;
           const rawQty = Number(variantQtyMap[key] || 0);
@@ -577,8 +728,8 @@ export default function ProductsPage() {
           let vProfit = null;
           let vSell = null;
           let vOverridden = false;
-          if (varyPriceByVariant) {
-            if (vp.cost_price !== undefined && String(vp.cost_price).trim() !== '') {
+          if (varyPriceByVariant || priceJumpEnabled) {
+            if (varyPriceByVariant && vp.cost_price !== undefined && String(vp.cost_price).trim() !== '') {
               const numCost = Number(vp.cost_price);
               if (!Number.isFinite(numCost) || numCost < 0) {
                 setFormError(`Invalid cost price for Size ${size} / ${colour}.`);
@@ -586,18 +737,21 @@ export default function ProductsPage() {
               }
               vCost = numCost.toFixed(2);
             }
-            if (vp.profit_percent !== undefined && String(vp.profit_percent).trim() !== '') {
+            if (varyPriceByVariant && vp.profit_percent !== undefined && String(vp.profit_percent).trim() !== '') {
               vProfit = Number(vp.profit_percent).toFixed(2);
             }
-            if (vp.selling_price !== undefined && String(vp.selling_price).trim() !== '') {
+            if (vp.selling_price !== undefined && String(vp.selling_price).trim() !== '' && (vp.is_selling_price_overridden || !priceJumpEnabled)) {
               const numSell = Number(vp.selling_price);
               if (!Number.isFinite(numSell) || numSell < 0) {
                 setFormError(`Invalid selling price for Size ${size} / ${colour}.`);
                 return;
               }
               vSell = numSell.toFixed(2);
+              vOverridden = Boolean(vp.is_selling_price_overridden);
+            } else if (priceJumpEnabled && priceJumpBySize.has(size)) {
+              vSell = priceJumpBySize.get(size);
+              vOverridden = false;
             }
-            vOverridden = Boolean(vp.is_selling_price_overridden);
           }
           variants.push({
             size,
@@ -616,13 +770,20 @@ export default function ProductsPage() {
       payload.variants = variants;
     }
 
+    if (productSubmitLockRef.current) return;
+    productSubmitLockRef.current = true;
     try {
       let savedId;
       if (editingProduct) {
         const res = await updateProduct(editingProduct.id, payload);
         savedId = res?.data?.id || editingProduct.id;
       } else {
-        const res = await createProduct(payload);
+        const { result: res } = await executeIdempotentRequest({
+          keyRef: productKeyRef,
+          prefix: 'prod',
+          fn: (key) => createProduct(payload, key),
+          alreadyCommittedMessage: 'This product has already been created.',
+        });
         savedId = res?.data?.id;
       }
 
@@ -653,6 +814,8 @@ export default function ProductsPage() {
       window.dispatchEvent(new Event('inventory-updated'));
     } catch (err) {
       setFormError(normalizeApiError(err).message);
+    } finally {
+      productSubmitLockRef.current = false;
     }
   };
 
@@ -714,10 +877,16 @@ export default function ProductsPage() {
         title="Products"
         description="Manage product catalog, pricing, GST rates, and stock thresholds."
         actions={
-          <Button size="md" onClick={openCreateModal}>
-            <Plus className="h-4 w-4" />
-            Add Product
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant="outline" size="md" onClick={() => setA4SheetOpen(true)}>
+              <Printer className="h-4 w-4" />
+              Print Barcodes
+            </Button>
+            <Button size="md" onClick={openCreateModal}>
+              <Plus className="h-4 w-4" />
+              Add Product
+            </Button>
+          </div>
         }
       >
         {/* Filters */}
@@ -1221,13 +1390,14 @@ export default function ProductsPage() {
                 options={categories.map((c) => ({ value: String(c.id), label: c.name }))}
                 {...register('category_id')}
               />
-              <Select
-                label="Unit"
-                required
-                error={errors.unit_id?.message}
-                options={units.map((u) => ({ value: String(u.id), label: `${u.name} (${u.short_name})` }))}
-                {...register('unit_id')}
-              />
+              <div className="space-y-1.5">
+                <label className="block text-sm font-medium text-[var(--text-primary)]">
+                  Unit
+                </label>
+                <div className="flex h-10 items-center rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)]/60 px-3 text-sm font-medium text-[var(--text-secondary)]">
+                  Pieces (pcs)
+                </div>
+              </div>
             </div>
           </div>
 
@@ -1243,7 +1413,7 @@ export default function ProductsPage() {
             </div>
 
             <div>
-              <p className="mb-1.5 text-xs font-medium text-[var(--text-secondary)]">Sizes (32 – 50)</p>
+              <p className="mb-1.5 text-xs font-medium text-[var(--text-secondary)]">Sizes (32 – 60)</p>
               <div className="flex flex-wrap gap-1.5">
                 {CLOTHING_SIZES.map((sz) => {
                   const active = selectedSizes.includes(sz);
@@ -1364,77 +1534,110 @@ export default function ProductsPage() {
                   </div>
                 )}
 
-                <div className="max-h-60 overflow-auto rounded-md border border-[var(--border-color)] bg-[var(--bg-surface)]">
-                  <table className="w-full border-collapse text-xs">
-                    <thead className="sticky top-0 bg-[var(--bg-subtle)]">
-                      <tr>
-                        <th className="border-b border-r border-[var(--border-color)] px-2.5 py-1.5 text-left font-semibold">
-                          Size \ Colour
-                        </th>
-                        {selectedColours.map((col) => (
-                          <th key={col} className="border-b border-[var(--border-color)] px-2 py-1.5 text-center font-semibold">
-                            <span className="inline-flex items-center gap-1">
-                              <span
-                                className="h-2 w-2 rounded-full border border-slate-400/50"
-                                style={{ backgroundColor: getColourHex(col) }}
-                              />
-                              {col}
-                            </span>
-                          </th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {selectedSizes.map((sz) => (
-                        <tr key={sz} className="border-b border-[var(--border-color)] last:border-b-0">
-                          <td className="border-r border-[var(--border-color)] bg-[var(--bg-subtle)]/40 px-2.5 py-1.5 font-semibold">
-                            {sz}
-                          </td>
-                          {selectedColours.map((col) => {
-                            const key = `${sz}||${col}`;
-                            const isExisting = Boolean(editingProduct && existingVariantMap[key]);
-                            const vp = variantPriceMap[key] || {};
-                            const hasCustom =
-                              varyPriceByVariant &&
-                              ((vp.cost_price !== undefined && String(vp.cost_price).trim() !== '') ||
-                                (vp.selling_price !== undefined && String(vp.selling_price).trim() !== ''));
-                            return (
-                              <td key={key} className="p-1.5 text-center align-middle">
-                                <input
-                                  type="number"
-                                  min="0"
-                                  step="1"
-                                  disabled={isExisting}
-                                  title="Quantity"
-                                  placeholder="0"
-                                  value={variantQtyMap[key] ?? ''}
-                                  onChange={(e) =>
-                                    setVariantQtyMap((prev) => ({ ...prev, [key]: e.target.value }))
-                                  }
-                                  className="h-8 w-20 rounded border border-[var(--border-color)] bg-[var(--bg-surface)] px-2 text-right text-xs font-medium tabular-nums focus:border-blue-500 focus:outline-none disabled:bg-[var(--bg-subtle)] disabled:text-[var(--text-muted)]"
-                                />
-                                {varyPriceByVariant && (
-                                  <button
-                                    type="button"
-                                    onClick={() => setVariantPriceEditorOpen(true)}
-                                    className={`mt-1 block w-full text-center text-[10px] hover:underline ${
-                                      hasCustom
-                                        ? 'font-semibold text-blue-600 dark:text-blue-400'
-                                        : 'text-[var(--text-muted)]'
-                                    }`}
-                                  >
-                                    {hasCustom
-                                      ? `Custom ₹${Number(vp.selling_price || baseSellingPrice || 0).toFixed(0)}`
-                                      : 'Common'}
-                                  </button>
-                                )}
-                              </td>
-                            );
-                          })}
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                <div className="max-h-72 space-y-2.5 overflow-y-auto pr-1">
+                  {orderedSelectedSizes.map((sz) => {
+                    const sizeJumpSell = priceJumpEnabled ? priceJumpBySize.get(sz) : null;
+                    return (
+                      <div
+                        key={sz}
+                        className="overflow-hidden rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)]"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-color)] bg-[var(--bg-subtle)]/50 px-3 py-1.5">
+                          <span className="text-xs font-semibold text-[var(--text-primary)]">
+                            Size {sz}
+                          </span>
+                          <div className="flex items-center gap-2 text-[11px] text-[var(--text-muted)]">
+                            {sizeJumpSell !== null && sizeJumpSell !== undefined && (
+                              <span className="rounded bg-blue-50 px-1.5 py-0.5 font-medium text-blue-700 dark:bg-blue-950/50 dark:text-blue-300">
+                                Price Jump: {formatCurrency(sizeJumpSell)}
+                              </span>
+                            )}
+                            <span>{selectedColours.length} {selectedColours.length === 1 ? 'colour' : 'colours'}</span>
+                          </div>
+                        </div>
+                        <table className="w-full border-collapse text-xs">
+                          <thead>
+                            <tr className="border-b border-[var(--border-color)] bg-[var(--bg-subtle)]/20 text-[11px] text-[var(--text-muted)]">
+                              <th className="px-3 py-1 text-left font-medium">Colour</th>
+                              {(varyPriceByVariant || priceJumpEnabled) && (
+                                <th className="px-3 py-1 text-right font-medium">Selling Price</th>
+                              )}
+                              <th className="px-3 py-1 text-right font-medium">
+                                {editingProduct ? 'Stock' : 'Opening Stock'}
+                              </th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-[var(--border-color)]/70">
+                            {selectedColours.map((col) => {
+                              const key = `${sz}||${col}`;
+                              const isExisting = Boolean(editingProduct && existingVariantMap[key]);
+                              const vp = variantPriceMap[key] || {};
+                              const hasCustom =
+                                varyPriceByVariant &&
+                                ((vp.cost_price !== undefined && String(vp.cost_price).trim() !== '') ||
+                                  (vp.selling_price !== undefined && String(vp.selling_price).trim() !== ''));
+                              const effectiveSell =
+                                vp.is_selling_price_overridden && vp.selling_price !== undefined && String(vp.selling_price).trim() !== ''
+                                  ? vp.selling_price
+                                  : priceJumpEnabled && sizeJumpSell !== undefined
+                                    ? sizeJumpSell
+                                    : hasCustom && vp.selling_price
+                                      ? vp.selling_price
+                                      : null;
+
+                              return (
+                                <tr key={key} className="hover:bg-[var(--bg-hover)]/30">
+                                  <td className="px-3 py-1.5">
+                                    <span className="inline-flex items-center gap-2 font-medium text-[var(--text-primary)]">
+                                      <span
+                                        className="h-2.5 w-2.5 rounded-full border border-slate-400/50"
+                                        style={{ backgroundColor: getColourHex(col) }}
+                                      />
+                                      {col}
+                                    </span>
+                                  </td>
+                                  {(varyPriceByVariant || priceJumpEnabled) && (
+                                    <td className="px-3 py-1.5 text-right">
+                                      <button
+                                        type="button"
+                                        onClick={() => setVariantPriceEditorOpen(true)}
+                                        className={`text-[11px] hover:underline ${
+                                          hasCustom
+                                            ? 'font-semibold text-blue-600 dark:text-blue-400'
+                                            : priceJumpEnabled
+                                              ? 'font-medium text-emerald-700 dark:text-emerald-400'
+                                              : 'text-[var(--text-muted)]'
+                                        }`}
+                                      >
+                                        {effectiveSell !== null
+                                          ? `${formatCurrency(effectiveSell)}${hasCustom ? ' (Custom)' : priceJumpEnabled ? ' (Jump)' : ''}`
+                                          : 'Common'}
+                                      </button>
+                                    </td>
+                                  )}
+                                  <td className="px-3 py-1.5 text-right">
+                                    <input
+                                      type="number"
+                                      min="0"
+                                      step="1"
+                                      disabled={isExisting}
+                                      title="Quantity"
+                                      placeholder="1"
+                                      value={variantQtyMap[key] ?? ''}
+                                      onChange={(e) =>
+                                        setVariantQtyMap((prev) => ({ ...prev, [key]: e.target.value }))
+                                      }
+                                      className="h-8 w-24 rounded border border-[var(--border-color)] bg-[var(--bg-surface)] px-2 text-right text-xs font-medium tabular-nums focus:border-blue-500 focus:outline-none disabled:bg-[var(--bg-subtle)] disabled:text-[var(--text-muted)]"
+                                    />
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             )}
@@ -1838,6 +2041,13 @@ export default function ProductsPage() {
                                 },
                                 { key: 'variant_sku', header: 'Variant SKU', render: (v) => v.variant_sku || '—' },
                                 {
+                                  key: 'barcode',
+                                  header: 'Barcode',
+                                  render: (v) => (
+                                    <span className="font-mono text-[11px]">{v.barcode || '—'}</span>
+                                  ),
+                                },
+                                {
                                   key: 'cost_price',
                                   header: 'Cost',
                                   align: 'right',
@@ -2075,11 +2285,93 @@ export default function ProductsPage() {
               {Number(baseProfitPercent ?? 7)}% · Selling {formatCurrency(baseSellingPrice || 0)}
             </span>
             <span className="text-[var(--text-muted)]">
-              Leave fields blank to inherit common pricing.
+              Leave fields blank to inherit common or price-jumping pricing.
             </span>
           </div>
 
-          <div className="max-h-[55vh] overflow-auto rounded-lg border border-[var(--border-color)]">
+          {/* Price Jumping Section */}
+          <div className="space-y-3 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)]/25 p-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <p className="font-semibold text-[var(--text-primary)]">Price Jumping (Size-Based Selling Price)</p>
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  Automatically increases selling price per size step across all colours without changing purchase price.
+                </p>
+              </div>
+              <Checkbox
+                label="Enable Price Jumping"
+                checked={priceJumpEnabled}
+                onChange={(e) => {
+                  const checked = e.target.checked;
+                  setPriceJumpEnabled(checked);
+                  if (checked) {
+                    setVaryPriceByVariant(true);
+                    if (priceJumpBasePrice === '' && baseSellingPrice !== undefined && baseSellingPrice !== '') {
+                      setPriceJumpBasePrice(String(baseSellingPrice));
+                    }
+                    if (priceJumpStep === '') {
+                      setPriceJumpStep('40');
+                    }
+                  }
+                }}
+              />
+            </div>
+
+            {priceJumpEnabled && (
+              <div className="space-y-3 border-t border-[var(--border-color)] pt-3">
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <div className="rounded-md border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 py-2">
+                    <span className="text-[11px] text-[var(--text-muted)]">Base Size (Lowest Selected)</span>
+                    <p className="mt-0.5 text-sm font-semibold text-[var(--text-primary)]">
+                      {orderedSelectedSizes[0] || '—'}
+                    </p>
+                  </div>
+                  <Input
+                    label="Base Selling Price (₹)"
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    placeholder={String(baseSellingPrice || '0.00')}
+                    value={priceJumpBasePrice}
+                    onChange={(e) => setPriceJumpBasePrice(e.target.value)}
+                  />
+                  <Input
+                    label="Price Increase per Size (₹)"
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    placeholder="40"
+                    value={priceJumpStep}
+                    onChange={(e) => setPriceJumpStep(e.target.value)}
+                  />
+                </div>
+
+                {priceJumpPreview.length > 0 && (
+                  <div>
+                    <p className="mb-1.5 text-[11px] font-medium text-[var(--text-secondary)]">
+                      Live Size Price Preview:
+                    </p>
+                    <div className="flex flex-wrap gap-1.5">
+                      {priceJumpPreview.map((row) => (
+                        <span
+                          key={row.size}
+                          className="inline-flex items-center gap-1 rounded-md border border-[var(--border-color)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] tabular-nums"
+                        >
+                          <strong className="text-[var(--text-primary)]">{row.size}</strong>
+                          <span className="text-[var(--text-muted)]">→</span>
+                          <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                            {formatCurrency(row.sellingPrice)}
+                          </span>
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="max-h-[45vh] overflow-auto rounded-lg border border-[var(--border-color)]">
             <table className="w-full border-collapse text-xs">
               <thead className="sticky top-0 bg-[var(--bg-subtle)]">
                 <tr>
@@ -2093,13 +2385,20 @@ export default function ProductsPage() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-color)]">
-                {selectedSizes.flatMap((sz) =>
+                {orderedSelectedSizes.flatMap((sz) =>
                   selectedColours.map((col) => {
                     const key = `${sz}||${col}`;
                     const vp = variantPriceMap[key] || {};
+                    const jumpSell = priceJumpEnabled ? priceJumpBySize.get(sz) : null;
+                    const isManualSellOverride = Boolean(
+                      vp.is_selling_price_overridden &&
+                        vp.selling_price !== undefined &&
+                        String(vp.selling_price).trim() !== ''
+                    );
                     const isCustom =
                       (vp.cost_price !== undefined && String(vp.cost_price).trim() !== '') ||
-                      (vp.selling_price !== undefined && String(vp.selling_price).trim() !== '');
+                      isManualSellOverride ||
+                      (!priceJumpEnabled && vp.selling_price !== undefined && String(vp.selling_price).trim() !== '');
                     return (
                       <tr key={key} className="hover:bg-[var(--bg-hover)]/40">
                         <td className="px-3 py-2 font-semibold">{sz}</td>
@@ -2179,8 +2478,14 @@ export default function ProductsPage() {
                             type="number"
                             min="0"
                             step="0.01"
-                            placeholder={String(baseSellingPrice || '0.00')}
-                            value={vp.selling_price ?? ''}
+                            placeholder={jumpSell || String(baseSellingPrice || '0.00')}
+                            value={
+                              isManualSellOverride
+                                ? (vp.selling_price ?? '')
+                                : priceJumpEnabled
+                                  ? ''
+                                  : (vp.selling_price ?? '')
+                            }
                             onChange={(e) =>
                               setVariantPriceMap((prev) => ({
                                 ...prev,
@@ -2191,7 +2496,7 @@ export default function ProductsPage() {
                                       ? prev[key].cost_price
                                       : String(baseCostPrice || 0),
                                   selling_price: e.target.value,
-                                  is_selling_price_overridden: true,
+                                  is_selling_price_overridden: e.target.value.trim() !== '',
                                 },
                               }))
                             }
@@ -2201,6 +2506,8 @@ export default function ProductsPage() {
                         <td className="px-3 py-1.5 text-center">
                           {isCustom ? (
                             <Badge variant="info">Custom</Badge>
+                          ) : priceJumpEnabled && jumpSell ? (
+                            <Badge variant="success">Jump</Badge>
                           ) : (
                             <Badge variant="neutral">Common</Badge>
                           )}
@@ -2320,6 +2627,12 @@ export default function ProductsPage() {
           </form>
         )}
       </Modal>
+
+      <BarcodeLabelModal
+        open={a4SheetOpen}
+        onClose={() => setA4SheetOpen(false)}
+        product={null}
+      />
     </div>
   );
 }

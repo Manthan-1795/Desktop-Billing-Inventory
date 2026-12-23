@@ -1,4 +1,4 @@
-export const CLOTHING_SIZES = ['32', '34', '36', '38', '40', '42', '44', '46', '48', '50'];
+export const CLOTHING_SIZES = ['32', '34', '36', '38', '40', '42', '44', '46', '48', '50', '52', '54', '56', '58', '60'];
 
 export const CLOTHING_COLOURS = [
   { name: 'Black', hex: '#111827' },

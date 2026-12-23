@@ -55,7 +55,7 @@ final class InvoicePdfService
 
         $dompdf = new Dompdf($options);
         $dompdf->loadHtml($html, 'UTF-8');
-        $dompdf->setPaper('A4', 'portrait');
+        $dompdf->setPaper('A5', 'portrait');
         $dompdf->render();
 
         $pdfBytes = $dompdf->output();
@@ -105,8 +105,10 @@ final class InvoicePdfService
             $this->invoices->getPayments($invoiceId),
             static fn (array $p): bool => ($p['status'] ?? '') === 'completed'
         ));
-        $company = $this->invoices->getCompanySettings();
-        $invSettings = $this->invoices->getInvoiceSettings();
+        $snapshotRaw = $invoice['business_profile_snapshot'] ?? null;
+        $snapshot = is_string($snapshotRaw) && $snapshotRaw !== '' ? json_decode($snapshotRaw, true) : null;
+        $company = is_array($snapshot) && $snapshot !== [] ? $snapshot : $this->invoices->getCompanySettings();
+        $invSettings = is_array($snapshot) && $snapshot !== [] ? $snapshot : $this->invoices->getInvoiceSettings();
 
         $esc = static fn (mixed $v): string => htmlspecialchars((string) ($v ?? ''), ENT_QUOTES, 'UTF-8');
         $fmt = static fn (mixed $v): string => '₹' . number_format((float) ($v ?? 0), 2, '.', ',');
@@ -121,17 +123,57 @@ final class InvoicePdfService
             return $str;
         };
 
-        $logoDataUri = $this->resolveLogoDataUri($company['logo_path'] ?? null);
+        $showLogo = array_key_exists('show_invoice_logo', $company) ? (bool) (int) $company['show_invoice_logo'] : true;
+        $showTagline = array_key_exists('show_tagline', $company) ? (bool) (int) $company['show_tagline'] : true;
+        $showAddress = array_key_exists('show_business_address', $company) ? (bool) (int) $company['show_business_address'] : true;
+        $showGstin = array_key_exists('show_gstin', $company) ? (bool) (int) $company['show_gstin'] : true;
+        $showContact = array_key_exists('show_contact_details', $company) ? (bool) (int) $company['show_contact_details'] : true;
+
+        $logoDataUri = $showLogo ? $this->resolveLogoDataUri($company['logo_path'] ?? null) : '';
         $amountWords = AmountInWords::toIndianRupees($invoice['total_amount']);
 
-        $companyName = $esc($company['company_name'] ?? 'My Business');
-        $companyAddress = trim(implode(', ', array_filter([
+        $displayHeaderName = trim((string) ($company['invoice_header_name'] ?? '')) !== ''
+            ? (string) $company['invoice_header_name']
+            : ((string) ($company['company_name'] ?? 'SIMRAN COLLECTION'));
+        $companyName = $esc($displayHeaderName);
+        $companyMetaLines = [];
+        if ($showTagline && !empty($company['tagline'])) {
+            $companyMetaLines[] = '<div class="muted" style="font-style: italic;">' . $esc($company['tagline']) . '</div>';
+        }
+        $addressParts = array_filter([
             $company['address_line1'] ?? '',
             $company['address_line2'] ?? '',
             $company['city'] ?? '',
             $company['state_name'] ?? '',
             $company['pincode'] ?? '',
-        ])));
+        ]);
+        if ($addressParts !== [] && !empty($company['country']) && strcasecmp((string) $company['country'], 'India') !== 0) {
+            $addressParts[] = $company['country'];
+        }
+        $companyAddress = trim(implode(', ', $addressParts));
+        if ($showAddress && $companyAddress !== '') {
+            $companyMetaLines[] = '<div class="muted">' . $esc($companyAddress) . '</div>';
+        }
+        if ($showGstin) {
+            $gstStateParts = array_filter([
+                !empty($company['gstin']) ? 'GSTIN: ' . $esc($company['gstin']) : '',
+                !empty($company['state_code']) ? 'State Code: ' . $esc($company['state_code']) : '',
+            ]);
+            if ($gstStateParts !== []) {
+                $companyMetaLines[] = '<div class="muted">' . implode(' | ', $gstStateParts) . '</div>';
+            }
+        }
+        if ($showContact) {
+            $contactParts = array_filter([
+                !empty($company['phone']) ? 'Phone: ' . $esc($company['phone']) : '',
+                !empty($company['email']) ? 'Email: ' . $esc($company['email']) : '',
+                !empty($company['website']) ? $esc($company['website']) : '',
+            ]);
+            if ($contactParts !== []) {
+                $companyMetaLines[] = '<div class="muted">' . implode(' | ', $contactParts) . '</div>';
+            }
+        }
+        $companyMetaHtml = implode("\n        ", $companyMetaLines);
 
         $rowsHtml = '';
         foreach ($items as $idx => $item) {
@@ -147,7 +189,7 @@ final class InvoicePdfService
             $variantLine = $variantParts !== [] ? ' | ' . implode(' | ', $variantParts) : '';
             $rowsHtml .= '<tr>'
                 . '<td class="c">' . ($idx + 1) . '</td>'
-                . '<td><strong>' . $esc($item['product_name']) . '</strong><br><span class="muted">SKU: ' . $esc($item['sku']) . $variantLine . '</span></td>'
+                . '<td class="item-col"><strong>' . $esc($item['product_name']) . '</strong><br><span class="muted">SKU: ' . $esc($item['sku']) . $variantLine . '</span></td>'
                 . '<td class="c">' . $esc($item['hsn_code'] ?: '—') . '</td>'
                 . '<td class="r">' . (int) round((float) $item['quantity']) . ' ' . $esc($item['unit_short_name']) . '</td>'
                 . '<td class="r">' . $fmt($item['unit_price']) . '</td>'
@@ -200,7 +242,26 @@ final class InvoicePdfService
             ? '<div class="box"><strong>Payments Received</strong><br>' . $paymentLinesHtml . '</div>'
             : '';
         $dueDateHtml = !empty($invoice['due_date'])
-            ? '<strong>Due Date:</strong> ' . $esc($fmtDate($invoice['due_date'])) . '<br>'
+            ? ' &nbsp;|&nbsp; <strong>Due Date:</strong> ' . $esc($fmtDate($invoice['due_date']))
+            : '';
+
+        $balancePaise = (int) round(((float) ($invoice['balance_amount'] ?? 0)) * 100, 0, PHP_ROUND_HALF_UP);
+        $balanceDueRow = $balancePaise > 0
+            ? '<tr><td>Balance Due</td><td class="r">' . $fmt($invoice['balance_amount']) . '</td></tr>'
+            : '';
+
+        $signatoryCompanyName = $esc(trim((string) ($company['company_name'] ?? '')) !== '' ? (string) $company['company_name'] : $displayHeaderName);
+        $signatoryLabelRaw = array_key_exists('authorized_signatory_label', $company)
+            ? trim((string) ($company['authorized_signatory_label'] ?? ''))
+            : 'Authorized Signatory';
+        $signatoryLineHtml = $signatoryLabelRaw !== ''
+            ? '<div class="signatory-line">' . $esc($signatoryLabelRaw) . '</div>'
+            : '';
+        $thankYouRaw = array_key_exists('footer_note', $invSettings)
+            ? trim((string) ($invSettings['footer_note'] ?? ''))
+            : 'Thank you for your business.';
+        $thankYouHtml = $thankYouRaw !== ''
+            ? '<div class="signatory-thanks">' . $esc($thankYouRaw) . '</div>'
             : '';
 
         return <<<HTML
@@ -210,47 +271,53 @@ final class InvoicePdfService
 <meta charset="utf-8">
 <title>Invoice {$esc($invoice['invoice_number'])}</title>
 <style>
-  @page { size: A4; margin: 14mm; }
-  body { font-family: "DejaVu Sans", Arial, sans-serif; font-size: 11px; color: #0f172a; margin: 0; }
-  .header { width: 100%; border-bottom: 2px solid #1e293b; padding-bottom: 10px; margin-bottom: 14px; }
+  @page { size: A5 portrait; margin: 7mm 7mm 22mm 7mm; }
+  body { font-family: "DejaVu Sans", Arial, sans-serif; font-size: 7.8px; line-height: 1.18; color: #000000; background: #ffffff; margin: 0; }
+  .page-border { position: fixed; top: -2mm; left: -2mm; width: 138mm; height: 200mm; border: 1px solid #000000; box-sizing: border-box; }
+  .header { width: 100%; table-layout: fixed; border-bottom: 1px solid #000000; padding-bottom: 3px; margin-bottom: 4px; border-collapse: collapse; }
   .header td { vertical-align: top; }
-  .title { font-size: 20px; font-weight: bold; color: #1d4ed8; text-align: right; }
-  .muted { color: #64748b; font-size: 10px; }
-  .meta { width: 100%; margin-bottom: 14px; border-collapse: collapse; }
-  .meta td { vertical-align: top; width: 50%; padding: 6px; border: 1px solid #cbd5e1; }
-  .items { width: 100%; border-collapse: collapse; margin-bottom: 14px; }
-  .items th { background: #f1f5f9; border: 1px solid #cbd5e1; padding: 6px 5px; font-size: 10px; text-align: left; }
-  .items td { border: 1px solid #cbd5e1; padding: 6px 5px; vertical-align: top; }
+  .title { font-size: 13.5px; font-weight: bold; color: #000000; text-align: right; line-height: 1.1; }
+  .shop-name { font-size: 11.5px; font-weight: bold; color: #000000; line-height: 1.15; }
+  .date-left { margin-top: 2px; font-size: 7.8px; color: #000000; }
+  .muted { color: #000000; font-size: 6.8px; }
+  .meta { width: 100%; table-layout: fixed; margin-bottom: 4px; border-collapse: collapse; }
+  .meta td { vertical-align: top; width: 50%; padding: 2.5px 4px; border: 1px solid #000000; font-size: 7.3px; line-height: 1.16; background: #ffffff; word-wrap: break-word; overflow-wrap: break-word; }
+  .items { width: 100%; table-layout: fixed; border-collapse: collapse; margin-bottom: 4px; }
+  .items thead { display: table-header-group; }
+  .items th { background: #ffffff; color: #000000; border: 1px solid #000000; padding: 2px 2.5px; font-size: 7px; font-weight: bold; text-align: left; }
+  .items td { border: 1px solid #000000; padding: 1.5px 2.5px; vertical-align: top; font-size: 7.2px; line-height: 1.14; color: #000000; background: #ffffff; }
+  .items td.item-col { word-wrap: break-word; overflow-wrap: break-word; }
+  .items tr { page-break-inside: avoid; }
   .r { text-align: right; }
   .c { text-align: center; }
-  .summary-wrap { width: 100%; border-collapse: collapse; }
-  .summary-wrap td.left { width: 58%; vertical-align: top; padding-right: 12px; }
-  .summary-wrap td.right { width: 42%; vertical-align: top; }
+  .summary-wrap { width: 100%; table-layout: fixed; border-collapse: collapse; page-break-inside: avoid; border-top: 1px solid #000000; padding-top: 3px; }
+  .summary-wrap td.left { width: 54%; vertical-align: top; padding: 3px 5px 0 0; }
+  .summary-wrap td.right { width: 46%; vertical-align: top; padding-top: 3px; }
   .totals { width: 100%; border-collapse: collapse; }
-  .totals td { padding: 5px 6px; border-bottom: 1px solid #e2e8f0; }
-  .totals tr.grand td { border-top: 2px solid #1e293b; border-bottom: 2px solid #1e293b; font-weight: bold; font-size: 13px; background: #f8fafc; }
-  .box { border: 1px solid #cbd5e1; padding: 8px; margin-bottom: 8px; border-radius: 4px; font-size: 10px; }
-  .footer { margin-top: 18px; text-align: center; font-size: 10px; color: #64748b; }
+  .totals td { padding: 1.5px 3.5px; border-bottom: 1px solid #000000; font-size: 7.2px; color: #000000; background: #ffffff; }
+  .totals tr.grand td { border-top: 1.2px solid #000000; border-bottom: 1.2px solid #000000; font-weight: bold; font-size: 8.4px; color: #000000; background: #ffffff; }
+  .box { border: 1px solid #000000; padding: 2.5px 4px; margin-bottom: 3px; font-size: 7px; line-height: 1.16; color: #000000; background: #ffffff; }
+  .signatory-block { position: fixed; right: 0mm; bottom: -10.5mm; text-align: right; font-size: 7.5px; color: #000000; }
+  .signatory-line { border-top: 1px solid #000000; display: inline-block; padding-top: 2px; min-width: 105px; }
+  .signatory-thanks { position: fixed; left: -2mm; width: 138mm; bottom: -17mm; border-top: 1px solid #000000; padding: 3px 0; text-align: center; font-size: 7px; color: #000000; box-sizing: border-box; }
 </style>
 </head>
 <body>
+<div class="page-border"></div>
   <table class="header">
     <tr>
-      <td style="width: 60%;">
+      <td style="width: 56%;">
         {$logoDataUri}
-        <div style="font-size: 16px; font-weight: bold;">{$companyName}</div>
-        <div class="muted">{$esc($companyAddress)}</div>
-        <div class="muted">
-          GSTIN: {$esc($company['gstin'] ?? 'N/A')} | State Code: {$esc($company['state_code'] ?? 'N/A')}
+        <div class="shop-name">{$companyName}</div>
+        {$companyMetaHtml}
+        <div class="date-left">
+          <strong>Date:</strong> {$esc($fmtDate($invoice['invoice_date']))}{$dueDateHtml}
         </div>
-        <div class="muted">Phone: {$esc($company['phone'] ?? 'N/A')} | Email: {$esc($company['email'] ?? 'N/A')}</div>
       </td>
-      <td style="width: 40%;">
+      <td style="width: 44%;">
         <div class="title">TAX INVOICE</div>
-        <div class="r" style="margin-top: 6px;">
+        <div class="r" style="margin-top: 3px; font-size: 8px; line-height: 1.35;">
           <strong>Invoice #:</strong> {$esc($invoice['invoice_number'])}<br>
-          <strong>Date:</strong> {$esc($fmtDate($invoice['invoice_date']))}<br>
-          {$dueDateHtml}
           <strong>Status:</strong> {$esc(strtoupper((string) $invoice['status']))} ({$esc(strtoupper((string) ($invoice['payment_status'] ?? 'unpaid')))})<br>
           <strong>Payment Mode:</strong> {$esc($paymentMethodSummary)}<br>
           <strong>Supply:</strong> {$esc($invoice['supply_type'] === 'inter_state' ? 'Inter-State (IGST)' : 'Intra-State (CGST+SGST)')}
@@ -279,12 +346,12 @@ final class InvoicePdfService
     <thead>
       <tr>
         <th class="c" style="width: 4%;">#</th>
-        <th style="width: 28%;">Item</th>
-        <th class="c" style="width: 9%;">HSN</th>
-        <th class="r" style="width: 11%;">Qty</th>
-        <th class="r" style="width: 11%;">Rate</th>
+        <th style="width: 34%;">Item</th>
+        <th class="c" style="width: 6%;">HSN</th>
+        <th class="r" style="width: 10%;">Qty</th>
+        <th class="r" style="width: 10%;">Rate</th>
         <th class="r" style="width: 9%;">Disc.</th>
-        <th class="r" style="width: 10%;">Taxable</th>
+        <th class="r" style="width: 9%;">Taxable</th>
         <th class="r" style="width: 8%;">GST</th>
         <th class="r" style="width: 10%;">Total</th>
       </tr>
@@ -314,17 +381,17 @@ final class InvoicePdfService
           <tr><td>Round Off</td><td class="r">{$fmt($invoice['round_off'])}</td></tr>
           <tr class="grand"><td>Grand Total</td><td class="r">{$fmt($invoice['total_amount'])}</td></tr>
           <tr><td>Paid ({$esc($paymentMethodSummary)})</td><td class="r">{$fmt($invoice['paid_amount'])}</td></tr>
-          <tr><td>Balance Due</td><td class="r">{$fmt($invoice['balance_amount'])}</td></tr>
+          {$balanceDueRow}
         </table>
-        <div style="margin-top: 26px; text-align: right; font-size: 10px;">
-          <div style="margin-bottom: 24px;">For <strong>{$companyName}</strong></div>
-          <div style="border-top: 1px solid #94a3b8; display: inline-block; padding-top: 3px; min-width: 140px;">Authorized Signatory</div>
-        </div>
       </td>
     </tr>
   </table>
 
-  <div class="footer">{$esc($invSettings['footer_note'] ?? 'Thank you for your business.')}</div>
+  <div class="signatory-block">
+    <div style="margin-bottom: 10px;">For <strong>{$signatoryCompanyName}</strong></div>
+    {$signatoryLineHtml}
+  </div>
+  {$thankYouHtml}
 </body>
 </html>
 HTML;

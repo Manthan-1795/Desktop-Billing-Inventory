@@ -41,14 +41,6 @@ final class ReferenceDataSeeder extends AbstractSeed
     {
         $units = [
             ['name' => 'Pieces', 'short_name' => 'pcs', 'allow_decimal' => 0],
-            ['name' => 'Kilograms', 'short_name' => 'kg', 'allow_decimal' => 1],
-            ['name' => 'Grams', 'short_name' => 'g', 'allow_decimal' => 1],
-            ['name' => 'Liters', 'short_name' => 'ltr', 'allow_decimal' => 1],
-            ['name' => 'Milliliters', 'short_name' => 'ml', 'allow_decimal' => 1],
-            ['name' => 'Meters', 'short_name' => 'mtr', 'allow_decimal' => 1],
-            ['name' => 'Boxes', 'short_name' => 'box', 'allow_decimal' => 0],
-            ['name' => 'Packets', 'short_name' => 'pkt', 'allow_decimal' => 0],
-            ['name' => 'Dozens', 'short_name' => 'doz', 'allow_decimal' => 0],
         ];
 
         $check = $this->getAdapter()->getConnection()->prepare('SELECT id FROM units WHERE short_name = ? LIMIT 1');

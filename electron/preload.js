@@ -10,4 +10,5 @@ contextBridge.exposeInMainWorld('desktopApp', {
     chrome: process.versions.chrome,
   },
   printInvoice: (invoiceId, token) => ipcRenderer.invoke('invoice:print', { invoiceId, token }),
+  printHtml: (html, options) => ipcRenderer.invoke('html:print', { html, options }),
 });

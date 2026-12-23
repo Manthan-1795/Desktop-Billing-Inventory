@@ -21,6 +21,11 @@ export async function logoutUser() {
   return res.data;
 }
 
+export async function fetchBusinessProfile() {
+  const res = await apiClient.get('/v1/settings/business-profile');
+  return res.data?.data || {};
+}
+
 export async function fetchCompanySettings() {
   const res = await apiClient.get('/v1/settings/company');
   return res.data?.data || {};

@@ -44,6 +44,12 @@ const PAY_BADGE = {
   unpaid: 'danger',
 };
 
+const RETURN_BADGE = {
+  none: { variant: 'neutral', label: 'No Return' },
+  partial: { variant: 'warning', label: 'Partially Returned' },
+  full: { variant: 'danger', label: 'Fully Returned' },
+};
+
 export default function InvoicesPage() {
   const [invoices, setInvoices] = useState([]);
   const [pagination, setPagination] = useState({ page: 1, total_pages: 1, total: 0 });
@@ -53,6 +59,7 @@ export default function InvoicesPage() {
   const [customerId, setCustomerId] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
   const [paymentStatus, setPaymentStatus] = useState('all');
+  const [returnStatus, setReturnStatus] = useState('all');
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
   const [page, setPage] = useState(1);
@@ -90,6 +97,7 @@ export default function InvoicesPage() {
         customer_id: customerId || undefined,
         status: statusFilter,
         payment_status: paymentStatus,
+        return_status: returnStatus,
         date_from: dateFrom || undefined,
         date_to: dateTo || undefined,
       });
@@ -100,7 +108,7 @@ export default function InvoicesPage() {
     } finally {
       setLoading(false);
     }
-  }, [page, search, customerId, statusFilter, paymentStatus, dateFrom, dateTo]);
+  }, [page, search, customerId, statusFilter, paymentStatus, returnStatus, dateFrom, dateTo]);
 
   useEffect(() => {
     loadCustomers();
@@ -178,7 +186,7 @@ export default function InvoicesPage() {
           </Link>
         }
       >
-        <div className="grid gap-3 md:grid-cols-6">
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-7">
         <SearchInput
           value={search}
           onChange={(e) => {
@@ -227,6 +235,21 @@ export default function InvoicesPage() {
             { value: 'unpaid', label: 'Unpaid' },
             { value: 'partial', label: 'Partial' },
             { value: 'paid', label: 'Paid' },
+          ]}
+        />
+        <Select
+          aria-label="Filter by return status"
+          value={returnStatus}
+          onChange={(e) => {
+            setReturnStatus(e.target.value);
+            setPage(1);
+          }}
+          options={[
+            { value: 'all', label: 'All Returns' },
+            { value: 'none', label: 'No Return' },
+            { value: 'partial', label: 'Partially Returned' },
+            { value: 'full', label: 'Fully Returned' },
+            { value: 'returned', label: 'Any Returned' },
           ]}
         />
         <Input
@@ -286,7 +309,16 @@ export default function InvoicesPage() {
                 key: 'total_amount',
                 header: 'Grand Total',
                 align: 'right',
-                render: (row) => <span className="font-medium">{formatCurrency(row.total_amount)}</span>,
+                render: (row) => (
+                  <div>
+                    <span className="font-medium">{formatCurrency(row.total_amount)}</span>
+                    {Number(row.returned_amount || 0) > 0 && (
+                      <div className="text-[11px] text-amber-600 dark:text-amber-400">
+                        Ret: -{formatCurrency(row.returned_amount)} · Net: {formatCurrency(row.net_total_amount)}
+                      </div>
+                    )}
+                  </div>
+                ),
               },
               {
                 key: 'balance_amount',
@@ -297,16 +329,24 @@ export default function InvoicesPage() {
               {
                 key: 'status',
                 header: 'Status',
-                render: (row) => (
-                  <div className="flex flex-col items-start gap-1">
-                    <Badge variant={STATUS_BADGE[row.status] || 'neutral'}>{row.status}</Badge>
-                    {row.status === 'finalized' && (
-                      <Badge variant={PAY_BADGE[row.payment_status] || 'neutral'}>
-                        {row.payment_status}
-                      </Badge>
-                    )}
-                  </div>
-                ),
+                render: (row) => {
+                  const retMeta = RETURN_BADGE[row.return_status || 'none'] || RETURN_BADGE.none;
+                  return (
+                    <div className="flex flex-col items-start gap-1">
+                      <div className="flex flex-wrap items-center gap-1">
+                        <Badge variant={STATUS_BADGE[row.status] || 'neutral'}>{row.status}</Badge>
+                        {row.status === 'finalized' && (
+                          <Badge variant={PAY_BADGE[row.payment_status] || 'neutral'}>
+                            {row.payment_status}
+                          </Badge>
+                        )}
+                      </div>
+                      {row.status === 'finalized' && (
+                        <Badge variant={retMeta.variant}>{retMeta.label}</Badge>
+                      )}
+                    </div>
+                  );
+                },
               },
               {
                 key: 'actions',
@@ -380,7 +420,7 @@ export default function InvoicesPage() {
               </Button>
               <Button variant="outline" size="sm" onClick={() => handlePrint(detail.id)}>
                 <Printer className="h-3.5 w-3.5" />
-                Print A4
+                Print A5
               </Button>
               <Button size="sm" onClick={() => setDetailOpen(false)}>
                 Close
@@ -412,9 +452,14 @@ export default function InvoicesPage() {
                 </p>
               </div>
               <div>
-                <span className="text-[var(--text-muted)]">Status</span>
-                <div className="mt-0.5">
+                <span className="text-[var(--text-muted)]">Status &amp; Return</span>
+                <div className="mt-0.5 flex flex-wrap gap-1">
                   <Badge variant={STATUS_BADGE[detail.status] || 'neutral'}>{detail.status}</Badge>
+                  {detail.status === 'finalized' && (
+                    <Badge variant={(RETURN_BADGE[detail.return_status || 'none'] || RETURN_BADGE.none).variant}>
+                      {(RETURN_BADGE[detail.return_status || 'none'] || RETURN_BADGE.none).label}
+                    </Badge>
+                  )}
                 </div>
               </div>
               <div>
@@ -435,6 +480,7 @@ export default function InvoicesPage() {
                 },
                 { key: 'hsn_code', header: 'HSN', render: (r) => r.hsn_code || '—' },
                 { key: 'quantity', header: 'Qty', align: 'right', render: (r) => `${formatQuantity(r.quantity)} ${r.unit_short_name}` },
+                { key: 'returned_quantity', header: 'Returned', align: 'right', render: (r) => `${formatQuantity(r.returned_quantity || 0)} ${r.unit_short_name}` },
                 { key: 'unit_price', header: 'Rate', align: 'right', render: (r) => formatCurrency(r.unit_price) },
                 { key: 'taxable_amount', header: 'Taxable', align: 'right', render: (r) => formatCurrency(r.taxable_amount) },
                 { key: 'gst_rate', header: 'GST%', align: 'right', render: (r) => `${Number(r.gst_rate)}%` },
@@ -468,6 +514,14 @@ export default function InvoicesPage() {
                 <div>
                   <span className="text-[var(--text-muted)]">Balance Due: </span>
                   <strong>{formatCurrency(detail.balance_amount)}</strong>
+                </div>
+                <div>
+                  <span className="text-[var(--text-muted)]">Total Returned: </span>
+                  <strong>{formatCurrency(detail.returned_amount || 0)}</strong>
+                </div>
+                <div>
+                  <span className="text-[var(--text-muted)]">Net Sale: </span>
+                  <strong>{formatCurrency(detail.net_total_amount ?? detail.total_amount)}</strong>
                 </div>
                 {detail.due_date && (
                   <div>
@@ -512,6 +566,55 @@ export default function InvoicesPage() {
                     ]}
                     data={detail.payments || []}
                   />
+                )}
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardContent className="space-y-2">
+                <div className="text-xs font-semibold text-[var(--text-primary)]">
+                  Sales Returns ({(detail.sales_returns || []).length})
+                </div>
+                {(detail.sales_returns || []).length === 0 ? (
+                  <p className="text-xs text-[var(--text-muted)]">
+                    No sales returns recorded against this invoice.
+                  </p>
+                ) : (
+                  <div className="space-y-2">
+                    {(detail.sales_returns || []).map((sr) => (
+                      <div
+                        key={sr.id}
+                        className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)]/40 p-2.5 text-xs"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-semibold text-[var(--text-primary)]">
+                            {sr.return_number} · {formatDate(sr.return_date)}
+                          </span>
+                          <span className="font-semibold text-amber-600 dark:text-amber-400">
+                            Returned: {formatCurrency(sr.total_amount)} ({sr.refund_method || 'credit_note'})
+                          </span>
+                        </div>
+                        {sr.reason && (
+                          <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">Reason: {sr.reason}</p>
+                        )}
+                        <div className="mt-1.5 space-y-0.5 text-[11px] text-[var(--text-secondary)]">
+                          {(sr.items || []).map((sri) => (
+                            <div key={sri.id} className="flex justify-between">
+                              <span>
+                                {sri.product_name}
+                                {formatVariantLabel(sri.size_snapshot, sri.colour_snapshot)
+                                  ? ` (${formatVariantLabel(sri.size_snapshot, sri.colour_snapshot)})`
+                                  : ''}
+                              </span>
+                              <span>
+                                {formatQuantity(sri.quantity)} {sri.unit_short_name || 'pcs'} · {formatCurrency(sri.line_total)}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
                 )}
               </CardContent>
             </Card>

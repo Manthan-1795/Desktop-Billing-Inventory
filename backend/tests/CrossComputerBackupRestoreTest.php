@@ -11,6 +11,10 @@ use App\Models\SettingsRepository;
 use App\Services\BackupService;
 
 Env::load(dirname(__DIR__));
+$tmpRoot = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'dbi_ccbr_' . uniqid();
+$_ENV['APP_BACKUP_DIR'] = $tmpRoot . DIRECTORY_SEPARATOR . 'backups';
+$_ENV['APP_ASSETS_DIR'] = $tmpRoot . DIRECTORY_SEPARATOR . 'assets';
+$_ENV['APP_CONFIG_DIR'] = $tmpRoot . DIRECTORY_SEPARATOR . 'config';
 $pdo = Database::connect();
 $service = new BackupService();
 

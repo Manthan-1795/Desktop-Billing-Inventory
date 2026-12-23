@@ -42,7 +42,40 @@ final class SettingsRepository extends BaseRepository
         $logoPath = $row['logo_path'] ?? null;
         unset($row['logo_path']);
         $row['has_logo'] = is_string($logoPath) && $logoPath !== '' && is_file($logoPath);
+        $row['company_name'] = trim((string) ($row['company_name'] ?? '')) !== '' ? (string) $row['company_name'] : 'SIMRAN COLLECTION';
+        $row['country'] = trim((string) ($row['country'] ?? '')) !== '' ? (string) $row['country'] : 'India';
+        $row['barcode_footer_text'] = array_key_exists('barcode_footer_text', $row) && $row['barcode_footer_text'] !== null
+            ? (string) $row['barcode_footer_text']
+            : 'SIMRAN COLLECTION';
+        $row['authorized_signatory_label'] = array_key_exists('authorized_signatory_label', $row) && $row['authorized_signatory_label'] !== null
+            ? (string) $row['authorized_signatory_label']
+            : 'Authorized Signatory';
+        foreach ([
+            'show_barcode_footer',
+            'show_invoice_logo',
+            'show_business_address',
+            'show_contact_details',
+            'show_gstin',
+            'show_tagline',
+        ] as $flag) {
+            $row[$flag] = array_key_exists($flag, $row) ? (bool) (int) $row[$flag] : true;
+        }
         return $row;
+    }
+
+    public function getBusinessProfile(): array
+    {
+        $company = $this->getCompanySettings();
+        $invoice = $this->getInvoiceSettings();
+        return array_merge($company, [
+            'footer_note' => $invoice['footer_note'] ?? null,
+            'terms_and_conditions' => $invoice['terms_and_conditions'] ?? null,
+            'default_payment_terms' => $invoice['default_payment_terms'] ?? null,
+            'bank_name' => $invoice['bank_name'] ?? null,
+            'bank_account_number' => $invoice['bank_account_number'] ?? null,
+            'bank_ifsc' => $invoice['bank_ifsc'] ?? null,
+            'upi_id' => $invoice['upi_id'] ?? null,
+        ]);
     }
 
     public function getRawLogoPath(): ?string
@@ -56,16 +89,62 @@ final class SettingsRepository extends BaseRepository
     {
         $userId = $this->resolveUpdatedBy($userId);
         $existing = $this->fetchOne('SELECT id FROM company_settings LIMIT 1');
+        $params = [
+            'company_name' => $data['company_name'],
+            'tagline' => $data['tagline'] ?? null,
+            'invoice_header_name' => $data['invoice_header_name'] ?? null,
+            'barcode_footer_text' => $data['barcode_footer_text'] ?? null,
+            'authorized_signatory_label' => $data['authorized_signatory_label'] ?? 'Authorized Signatory',
+            'show_barcode_footer' => !empty($data['show_barcode_footer']) ? 1 : 0,
+            'show_invoice_logo' => !empty($data['show_invoice_logo']) ? 1 : 0,
+            'show_business_address' => !empty($data['show_business_address']) ? 1 : 0,
+            'show_contact_details' => !empty($data['show_contact_details']) ? 1 : 0,
+            'show_gstin' => !empty($data['show_gstin']) ? 1 : 0,
+            'show_tagline' => !empty($data['show_tagline']) ? 1 : 0,
+            'legal_name' => $data['legal_name'] ?? null,
+            'gstin' => $data['gstin'] ?? null,
+            'pan' => $data['pan'] ?? null,
+            'state_name' => $data['state_name'] ?? null,
+            'state_code' => $data['state_code'] ?? null,
+            'phone' => $data['phone'] ?? null,
+            'email' => $data['email'] ?? null,
+            'website' => $data['website'] ?? null,
+            'address_line1' => $data['address_line1'] ?? null,
+            'address_line2' => $data['address_line2'] ?? null,
+            'city' => $data['city'] ?? null,
+            'pincode' => $data['pincode'] ?? null,
+            'country' => !empty($data['country']) ? $data['country'] : 'India',
+            'updated_by' => $userId,
+        ];
         if ($existing === null) {
             $this->execute(
-                'INSERT INTO company_settings (company_name, legal_name, gstin, pan, state_name, state_code, phone, email, website, address_line1, address_line2, city, pincode, updated_by)
-                 VALUES (:company_name, :legal_name, :gstin, :pan, :state_name, :state_code, :phone, :email, :website, :address_line1, :address_line2, :city, :pincode, :updated_by)',
-                array_merge($data, ['updated_by' => $userId])
+                'INSERT INTO company_settings (
+                    company_name, tagline, invoice_header_name, barcode_footer_text, authorized_signatory_label,
+                    show_barcode_footer, show_invoice_logo, show_business_address, show_contact_details, show_gstin, show_tagline,
+                    legal_name, gstin, pan, state_name, state_code, phone, email, website,
+                    address_line1, address_line2, city, pincode, country, updated_by
+                 ) VALUES (
+                    :company_name, :tagline, :invoice_header_name, :barcode_footer_text, :authorized_signatory_label,
+                    :show_barcode_footer, :show_invoice_logo, :show_business_address, :show_contact_details, :show_gstin, :show_tagline,
+                    :legal_name, :gstin, :pan, :state_name, :state_code, :phone, :email, :website,
+                    :address_line1, :address_line2, :city, :pincode, :country, :updated_by
+                 )',
+                $params
             );
         } else {
             $this->execute(
                 'UPDATE company_settings SET
                     company_name = :company_name,
+                    tagline = :tagline,
+                    invoice_header_name = :invoice_header_name,
+                    barcode_footer_text = :barcode_footer_text,
+                    authorized_signatory_label = :authorized_signatory_label,
+                    show_barcode_footer = :show_barcode_footer,
+                    show_invoice_logo = :show_invoice_logo,
+                    show_business_address = :show_business_address,
+                    show_contact_details = :show_contact_details,
+                    show_gstin = :show_gstin,
+                    show_tagline = :show_tagline,
                     legal_name = :legal_name,
                     gstin = :gstin,
                     pan = :pan,
@@ -78,9 +157,10 @@ final class SettingsRepository extends BaseRepository
                     address_line2 = :address_line2,
                     city = :city,
                     pincode = :pincode,
+                    country = :country,
                     updated_by = :updated_by
                  WHERE id = :id',
-                array_merge($data, ['id' => (int) $existing['id'], 'updated_by' => $userId])
+                array_merge($params, ['id' => (int) $existing['id']])
             );
         }
 

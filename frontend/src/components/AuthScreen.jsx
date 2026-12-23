@@ -80,7 +80,7 @@ export function AuthScreen() {
               required
               value={fullName}
               onChange={(e) => setFullName(e.target.value)}
-              placeholder="e.g., Rajesh Sharma"
+              placeholder="Manthan Kore"
               autoFocus
             />
           )}
@@ -90,7 +90,7 @@ export function AuthScreen() {
             required
             value={username}
             onChange={(e) => setUsername(e.target.value)}
-            placeholder={needsSetup ? 'e.g., admin' : 'Enter username or email'}
+            placeholder={needsSetup ? 'admin' : 'koremanthanp@gmail.com'}
             autoFocus={!needsSetup}
           />
 
@@ -100,7 +100,7 @@ export function AuthScreen() {
               type="email"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
-              placeholder="admin@company.local"
+              placeholder="koremanthanp@gmail.com"
             />
           )}
 

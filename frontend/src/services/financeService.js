@@ -5,8 +5,9 @@ export async function fetchCustomerPayments(params = {}) {
   return res.data?.data || { items: [], pagination: { page: 1, total_pages: 1, total: 0 } };
 }
 
-export async function recordCustomerPayment(payload) {
-  const res = await apiClient.post('/v1/payments', payload);
+export async function recordCustomerPayment(payload, idempotencyKey = null) {
+  const headers = idempotencyKey ? { 'X-Idempotency-Key': idempotencyKey } : undefined;
+  const res = await apiClient.post('/v1/payments', payload, { headers });
   return res.data;
 }
 
@@ -20,8 +21,9 @@ export async function fetchSupplierPayments(params = {}) {
   return res.data?.data || { items: [], pagination: { page: 1, total_pages: 1, total: 0 } };
 }
 
-export async function recordSupplierPayment(payload) {
-  const res = await apiClient.post('/v1/supplier-payments', payload);
+export async function recordSupplierPayment(payload, idempotencyKey = null) {
+  const headers = idempotencyKey ? { 'X-Idempotency-Key': idempotencyKey } : undefined;
+  const res = await apiClient.post('/v1/supplier-payments', payload, { headers });
   return res.data;
 }
 
@@ -40,8 +42,9 @@ export async function fetchSalesReturnDetail(id) {
   return res.data?.data;
 }
 
-export async function createSalesReturn(payload) {
-  const res = await apiClient.post('/v1/sales-returns', payload);
+export async function createSalesReturn(payload, idempotencyKey = null) {
+  const headers = idempotencyKey ? { 'X-Idempotency-Key': idempotencyKey } : undefined;
+  const res = await apiClient.post('/v1/sales-returns', payload, { headers });
   return res.data;
 }
 
@@ -55,8 +58,9 @@ export async function fetchPurchaseReturnDetail(id) {
   return res.data?.data;
 }
 
-export async function createPurchaseReturn(payload) {
-  const res = await apiClient.post('/v1/purchase-returns', payload);
+export async function createPurchaseReturn(payload, idempotencyKey = null) {
+  const headers = idempotencyKey ? { 'X-Idempotency-Key': idempotencyKey } : undefined;
+  const res = await apiClient.post('/v1/purchase-returns', payload, { headers });
   return res.data;
 }
 
@@ -70,8 +74,9 @@ export async function fetchExpenses(params = {}) {
   return res.data?.data || { items: [], pagination: { page: 1, total_pages: 1, total: 0 } };
 }
 
-export async function createExpense(payload) {
-  const res = await apiClient.post('/v1/expenses', payload);
+export async function createExpense(payload, idempotencyKey = null) {
+  const headers = idempotencyKey ? { 'X-Idempotency-Key': idempotencyKey } : undefined;
+  const res = await apiClient.post('/v1/expenses', payload, { headers });
   return res.data;
 }
 

@@ -60,11 +60,18 @@ final class ProductController
         JsonResponse::success('Product retrieved.', $product);
     }
 
+    public function lookupByBarcode(Request $request): void
+    {
+        $code = (string) $request->param('code');
+        $variant = $this->service->lookupByBarcode($code);
+        JsonResponse::success('Barcode variant retrieved.', $variant);
+    }
+
     public function store(Request $request): void
     {
         $data = Validator::validate($request->all(), [
             'category_id' => 'required|integer|min_value:1',
-            'unit_id' => 'required|integer|min_value:1',
+            'unit_id' => 'nullable|integer|min_value:1',
             'sku' => 'required|string|min:1|max:64',
             'barcode' => 'nullable|string|max:64',
             'name' => 'required|string|min:1|max:180',
@@ -74,6 +81,9 @@ final class ProductController
             'profit_percent' => 'nullable|decimal:2|min_value:0|max_value:1000',
             'selling_price' => 'required|decimal:2|min_value:0|max_value:99999999.99',
             'is_selling_price_overridden' => 'nullable|boolean',
+            'price_jump_enabled' => 'nullable|boolean',
+            'price_jump_base_price' => 'nullable|decimal:2|min_value:0|max_value:99999999.99',
+            'price_jump_step' => 'nullable|decimal:2|min_value:0|max_value:99999999.99',
             'mrp' => 'nullable|decimal:2|min_value:0|max_value:99999999.99',
             'gst_rate' => 'nullable|decimal:2|min_value:0|max_value:100',
             'is_tax_inclusive' => 'nullable|boolean',
@@ -94,7 +104,7 @@ final class ProductController
         $id = (int) $request->param('id');
         $data = Validator::validate($request->all(), [
             'category_id' => 'required|integer|min_value:1',
-            'unit_id' => 'required|integer|min_value:1',
+            'unit_id' => 'nullable|integer|min_value:1',
             'sku' => 'required|string|min:1|max:64',
             'barcode' => 'nullable|string|max:64',
             'name' => 'required|string|min:1|max:180',
@@ -104,6 +114,9 @@ final class ProductController
             'profit_percent' => 'nullable|decimal:2|min_value:0|max_value:1000',
             'selling_price' => 'required|decimal:2|min_value:0|max_value:99999999.99',
             'is_selling_price_overridden' => 'nullable|boolean',
+            'price_jump_enabled' => 'nullable|boolean',
+            'price_jump_base_price' => 'nullable|decimal:2|min_value:0|max_value:99999999.99',
+            'price_jump_step' => 'nullable|decimal:2|min_value:0|max_value:99999999.99',
             'mrp' => 'nullable|decimal:2|min_value:0|max_value:99999999.99',
             'gst_rate' => 'nullable|decimal:2|min_value:0|max_value:100',
             'is_tax_inclusive' => 'nullable|boolean',
