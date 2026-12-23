@@ -197,7 +197,7 @@ final class InventoryService
                 'notes' => $data['notes'] ?? ("Stock adjustment ({$variant['size']} / {$variant['colour']}, {$data['reason_type']})"),
             ]);
 
-            return [
+            $result = [
                 'adjustment_id' => $adjustmentId,
                 'adjustment_number' => $adjustmentNumber,
                 'movement_id' => $movementId,
@@ -206,7 +206,61 @@ final class InventoryService
                 'quantity_change' => $deltaFormatted,
                 'new_stock' => $newStockFormatted,
             ];
+            AuditService::log(
+                'stock.adjusted',
+                'stock_adjustment',
+                $adjustmentId,
+                "Stock {$direction} ({$deltaFormatted}) on product #{$productId} ({$variant['size']} / {$variant['colour']})",
+                ['stock' => $this->fromMilliUnits($currentMilli)],
+                ['stock' => $newStockFormatted, 'reason_type' => $data['reason_type']]
+            );
+            return $result;
         });
+    }
+
+    /**
+     * Reconciles product-level stock against variant totals and stock_movements ledger without mutating data.
+     *
+     * @return array{checked_products: int, mismatch_count: int, mismatches: list<array<string, mixed>>, is_reconciled: bool}
+     */
+    public function reconcileStock(): array
+    {
+        $pdo = Database::connect();
+        $rows = $pdo->query(
+            "SELECT
+                p.id AS product_id,
+                p.sku,
+                p.name,
+                CAST(p.current_stock AS DECIMAL(14,3)) AS product_stock,
+                COALESCE((SELECT SUM(pv.current_stock) FROM product_variants pv WHERE pv.product_id = p.id), 0) AS variant_stock_sum,
+                COALESCE((SELECT SUM(sm.quantity_change) FROM stock_movements sm WHERE sm.product_id = p.id), 0) AS movement_stock_sum
+             FROM products p
+             ORDER BY p.id ASC"
+        )->fetchAll(PDO::FETCH_ASSOC);
+
+        $mismatches = [];
+        foreach ($rows as $row) {
+            $pStock = round((float) $row['product_stock'], 3);
+            $vStock = round((float) $row['variant_stock_sum'], 3);
+            $mStock = round((float) $row['movement_stock_sum'], 3);
+            if (abs($pStock - $vStock) > 0.001 || abs($pStock - $mStock) > 0.001) {
+                $mismatches[] = [
+                    'product_id' => (int) $row['product_id'],
+                    'sku' => (string) $row['sku'],
+                    'name' => (string) $row['name'],
+                    'product_stock' => $pStock,
+                    'variant_stock_sum' => $vStock,
+                    'movement_stock_sum' => $mStock,
+                ];
+            }
+        }
+
+        return [
+            'checked_products' => count($rows),
+            'mismatch_count' => count($mismatches),
+            'mismatches' => $mismatches,
+            'is_reconciled' => count($mismatches) === 0,
+        ];
     }
 
     private function toMilliUnits(string $value): int

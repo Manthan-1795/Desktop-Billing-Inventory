@@ -91,6 +91,26 @@ final class ProductService
         return $product;
     }
 
+    /**
+     * Look up a single product variant by its unique permanent barcode ID.
+     *
+     * @return array<string, mixed>
+     */
+    public function lookupByBarcode(string $barcode): array
+    {
+        $clean = trim($barcode);
+        if ($clean === '' || strlen($clean) > 64) {
+            throw new ValidationException(['barcode' => ['A valid barcode ID is required.']]);
+        }
+
+        $variant = $this->variants->findByBarcode($clean);
+        if ($variant === null) {
+            throw new NotFoundException("No product variant found for barcode '{$clean}'.");
+        }
+
+        return $variant;
+    }
+
     public function create(array $data, ?string $actor = null): array
     {
         $this->assertReferencesAndUniqueness($data);
@@ -113,6 +133,11 @@ final class ProductService
             (float) ($data['min_stock_level'] ?? 0),
             $profitPercentVal
         );
+        [$jumpEnabled, $jumpBasePrice, $jumpStep, $normalizedVariants] = $this->applyPriceJumpingToVariants(
+            $data,
+            $normalizedVariants,
+            $sellingPrice
+        );
 
         $openingStock = (string) (int) ($data['opening_stock'] ?? 0);
         if ($normalizedVariants !== []) {
@@ -123,7 +148,7 @@ final class ProductService
             $openingStock = (string) $sumQty;
         }
 
-        $productId = Database::transaction(function (PDO $pdo) use ($data, $openingStock, $costPrice, $profitPercent, $sellingPrice, $isOverridden, $normalizedVariants, $actor): int {
+        $productId = Database::transaction(function (PDO $pdo) use ($data, $openingStock, $costPrice, $profitPercent, $sellingPrice, $isOverridden, $jumpEnabled, $jumpBasePrice, $jumpStep, $normalizedVariants, $actor): int {
             $id = $this->products->insert([
                 'category_id' => (int) $data['category_id'],
                 'unit_id' => (int) $data['unit_id'],
@@ -136,6 +161,9 @@ final class ProductService
                 'profit_percent' => $profitPercent,
                 'selling_price' => $sellingPrice,
                 'is_selling_price_overridden' => $isOverridden,
+                'price_jump_enabled' => $jumpEnabled,
+                'price_jump_base_price' => $jumpBasePrice,
+                'price_jump_step' => $jumpStep,
                 'mrp' => isset($data['mrp']) ? number_format((float) $data['mrp'], 2, '.', '') : null,
                 'gst_rate' => number_format((float) ($data['gst_rate'] ?? 0), 2, '.', ''),
                 'is_tax_inclusive' => (bool) ($data['is_tax_inclusive'] ?? false),
@@ -253,8 +281,14 @@ final class ProductService
             (float) ($data['min_stock_level'] ?? $existing['min_stock_level']),
             $profitPercentVal
         );
+        [$jumpEnabled, $jumpBasePrice, $jumpStep, $normalizedVariants] = $this->applyPriceJumpingToVariants(
+            $data,
+            $normalizedVariants,
+            $sellingPrice,
+            $existing
+        );
 
-        Database::transaction(function () use ($id, $data, $existing, $normalizedVariants, $costPrice, $profitPercent, $sellingPrice, $isOverridden, $actor): void {
+        Database::transaction(function () use ($id, $data, $existing, $normalizedVariants, $costPrice, $profitPercent, $sellingPrice, $isOverridden, $jumpEnabled, $jumpBasePrice, $jumpStep, $actor): void {
             $this->products->update($id, [
                 'category_id' => (int) $data['category_id'],
                 'unit_id' => (int) $data['unit_id'],
@@ -267,6 +301,9 @@ final class ProductService
                 'profit_percent' => $profitPercent,
                 'selling_price' => $sellingPrice,
                 'is_selling_price_overridden' => $isOverridden,
+                'price_jump_enabled' => $jumpEnabled,
+                'price_jump_base_price' => $jumpBasePrice,
+                'price_jump_step' => $jumpStep,
                 'mrp' => array_key_exists('mrp', $data)
                     ? ($data['mrp'] !== null ? number_format((float) $data['mrp'], 2, '.', '') : null)
                     : $existing['mrp'],
@@ -397,7 +434,7 @@ final class ProductService
             return [];
         }
 
-        $allowedSizes = ['32', '34', '36', '38', '40', '42', '44', '46', '48', '50', 'Default'];
+        $allowedSizes = ['32', '34', '36', '38', '40', '42', '44', '46', '48', '50', '52', '54', '56', '58', '60', 'Default'];
         $allowedColours = ['Black', 'White', 'Red', 'Blue', 'Green', 'Yellow', 'Pink', 'Purple', 'Orange', 'Brown', 'Grey', 'Maroon', 'Default'];
 
         $seen = [];
@@ -421,7 +458,7 @@ final class ProductService
             $colour = trim((string) $v['colour']);
             if (!in_array($size, $allowedSizes, true)) {
                 throw new ValidationException([
-                    "variants.{$idx}.size" => ["Invalid clothing size '{$size}'. Allowed sizes: 32 to 50."],
+                    "variants.{$idx}.size" => ["Invalid clothing size '{$size}'. Allowed sizes: 32 to 60."],
                 ]);
             }
             if (!in_array($colour, $allowedColours, true)) {
@@ -477,6 +514,92 @@ final class ProductService
         return $result;
     }
 
+    /**
+     * Resolve product-level Price Jumping settings and apply size-step selling prices
+     * to non-manually-overridden variants.
+     *
+     * @param list<array<string, mixed>> $normalizedVariants
+     * @return array{0: bool, 1: ?string, 2: ?string, 3: list<array<string, mixed>>}
+     */
+    private function applyPriceJumpingToVariants(
+        array $data,
+        array $normalizedVariants,
+        string $fallbackSellingPrice,
+        ?array $existing = null
+    ): array {
+        $enabled = array_key_exists('price_jump_enabled', $data)
+            ? (bool) $data['price_jump_enabled']
+            : (bool) ($existing['price_jump_enabled'] ?? false);
+
+        $baseRaw = array_key_exists('price_jump_base_price', $data)
+            ? $data['price_jump_base_price']
+            : ($existing['price_jump_base_price'] ?? null);
+        $stepRaw = array_key_exists('price_jump_step', $data)
+            ? $data['price_jump_step']
+            : ($existing['price_jump_step'] ?? null);
+
+        if (!$enabled) {
+            $baseStr = $baseRaw !== null && $baseRaw !== '' ? number_format((float) $baseRaw, 2, '.', '') : null;
+            $stepStr = $stepRaw !== null && $stepRaw !== '' ? number_format((float) $stepRaw, 2, '.', '') : null;
+            foreach ($normalizedVariants as &$v) {
+                if (empty($v['is_selling_price_overridden']) && ($v['cost_price'] === null || $v['cost_price'] === '')) {
+                    $v['selling_price'] = null;
+                }
+            }
+            unset($v);
+            return [false, $baseStr, $stepStr, $normalizedVariants];
+        }
+
+        $baseFloat = ($baseRaw !== null && $baseRaw !== '') ? (float) $baseRaw : (float) $fallbackSellingPrice;
+        $stepFloat = ($stepRaw !== null && $stepRaw !== '') ? (float) $stepRaw : 40.00;
+        if ($baseFloat < 0 || $stepFloat < 0) {
+            throw new ValidationException([
+                'price_jump_base_price' => ['Price jumping base price and step increment must be 0 or greater.'],
+            ]);
+        }
+
+        $baseStr = number_format($baseFloat, 2, '.', '');
+        $stepStr = number_format($stepFloat, 2, '.', '');
+        $basePaise = (int) round($baseFloat * 100);
+        $stepPaise = (int) round($stepFloat * 100);
+
+        $uniqueSizes = [];
+        foreach ($normalizedVariants as $v) {
+            $sz = (string) $v['size'];
+            if ($sz !== 'Default' && !in_array($sz, $uniqueSizes, true)) {
+                $uniqueSizes[] = $sz;
+            }
+        }
+        usort($uniqueSizes, static function (string $a, string $b): int {
+            if (is_numeric($a) && is_numeric($b)) {
+                return (float) $a <=> (float) $b;
+            }
+            return strnatcasecmp($a, $b);
+        });
+        $sizeStepIndex = array_flip($uniqueSizes);
+        $lowestSizeNum = ($uniqueSizes !== [] && is_numeric($uniqueSizes[0])) ? (float) $uniqueSizes[0] : null;
+
+        foreach ($normalizedVariants as &$v) {
+            if (!empty($v['is_selling_price_overridden'])) {
+                continue;
+            }
+            $sz = (string) $v['size'];
+            if (!isset($sizeStepIndex[$sz])) {
+                continue;
+            }
+            if ($lowestSizeNum !== null && is_numeric($sz)) {
+                $steps = max(0, (int) round(((float) $sz - $lowestSizeNum) / 2));
+            } else {
+                $steps = (int) $sizeStepIndex[$sz];
+            }
+            $computedPaise = $basePaise + ($steps * $stepPaise);
+            $v['selling_price'] = number_format($computedPaise / 100, 2, '.', '');
+        }
+        unset($v);
+
+        return [true, $baseStr, $stepStr, $normalizedVariants];
+    }
+
     public function duplicate(int $id, array $options, ?string $actor = null): array
     {
         $source = $this->products->findById($id);
@@ -528,6 +651,9 @@ final class ProductService
             'profit_percent' => $source['profit_percent'] ?? '7.00',
             'selling_price' => $source['selling_price'],
             'is_selling_price_overridden' => (bool) ($source['is_selling_price_overridden'] ?? false),
+            'price_jump_enabled' => (bool) ($source['price_jump_enabled'] ?? false),
+            'price_jump_base_price' => $source['price_jump_base_price'] ?? null,
+            'price_jump_step' => $source['price_jump_step'] ?? null,
             'mrp' => $source['mrp'],
             'gst_rate' => $source['gst_rate'],
             'is_tax_inclusive' => (bool) $source['is_tax_inclusive'],
@@ -1041,15 +1167,29 @@ final class ProductService
         }
     }
 
-    private function assertReferencesAndUniqueness(array $data, ?int $excludeId = null): void
+    private function assertReferencesAndUniqueness(array &$data, ?int $excludeId = null): void
     {
         if ($this->categories->findById((int) $data['category_id']) === null) {
             throw new ValidationException(['category_id' => ['Selected category does not exist.']]);
         }
 
-        if ($this->units->findById((int) $data['unit_id']) === null) {
-            throw new ValidationException(['unit_id' => ['Selected unit does not exist.']]);
+        $pcsUnit = $this->units->findPiecesUnit();
+        if ($pcsUnit === null) {
+            $pcsId = $this->units->create([
+                'name' => 'Pieces',
+                'short_name' => 'pcs',
+                'allow_decimal' => false,
+                'is_active' => true,
+            ]);
+            $pcsUnit = ['id' => $pcsId];
         }
+        $pcsUnitId = (int) $pcsUnit['id'];
+        if (isset($data['unit_id']) && $data['unit_id'] !== '' && $data['unit_id'] !== null) {
+            if ((int) $data['unit_id'] !== $pcsUnitId) {
+                throw new ValidationException(['unit_id' => ['Only Pieces (pcs) is supported as the product unit.']]);
+            }
+        }
+        $data['unit_id'] = $pcsUnitId;
 
         if ($this->products->existsBySku($data['sku'], $excludeId)) {
             throw new ConflictException('A product with this SKU already exists.', [

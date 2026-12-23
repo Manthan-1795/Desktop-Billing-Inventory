@@ -200,11 +200,15 @@ final class ProductRepository extends BaseRepository
         $this->execute(
             'INSERT INTO products (
                 category_id, unit_id, sku, barcode, name, description, hsn_code,
-                cost_price, profit_percent, selling_price, is_selling_price_overridden, mrp, gst_rate, is_tax_inclusive, tax_type,
+                cost_price, profit_percent, selling_price, is_selling_price_overridden,
+                price_jump_enabled, price_jump_base_price, price_jump_step,
+                mrp, gst_rate, is_tax_inclusive, tax_type,
                 min_stock_level, current_stock, is_active
             ) VALUES (
                 :category_id, :unit_id, :sku, :barcode, :name, :description, :hsn_code,
-                :cost_price, :profit_percent, :selling_price, :is_selling_price_overridden, :mrp, :gst_rate, :is_tax_inclusive, :tax_type,
+                :cost_price, :profit_percent, :selling_price, :is_selling_price_overridden,
+                :price_jump_enabled, :price_jump_base_price, :price_jump_step,
+                :mrp, :gst_rate, :is_tax_inclusive, :tax_type,
                 :min_stock_level, :current_stock, :is_active
             )',
             [
@@ -219,6 +223,9 @@ final class ProductRepository extends BaseRepository
                 'profit_percent' => $data['profit_percent'] ?? '7.00',
                 'selling_price' => $data['selling_price'],
                 'is_selling_price_overridden' => !empty($data['is_selling_price_overridden']) ? 1 : 0,
+                'price_jump_enabled' => !empty($data['price_jump_enabled']) ? 1 : 0,
+                'price_jump_base_price' => $data['price_jump_base_price'] ?? null,
+                'price_jump_step' => $data['price_jump_step'] ?? null,
                 'mrp' => $data['mrp'],
                 'gst_rate' => $data['gst_rate'],
                 'is_tax_inclusive' => $data['is_tax_inclusive'] ? 1 : 0,
@@ -246,6 +253,9 @@ final class ProductRepository extends BaseRepository
                 profit_percent = :profit_percent,
                 selling_price = :selling_price,
                 is_selling_price_overridden = :is_selling_price_overridden,
+                price_jump_enabled = :price_jump_enabled,
+                price_jump_base_price = :price_jump_base_price,
+                price_jump_step = :price_jump_step,
                 mrp = :mrp,
                 gst_rate = :gst_rate,
                 is_tax_inclusive = :is_tax_inclusive,
@@ -266,6 +276,9 @@ final class ProductRepository extends BaseRepository
                 'profit_percent' => $data['profit_percent'] ?? '7.00',
                 'selling_price' => $data['selling_price'],
                 'is_selling_price_overridden' => !empty($data['is_selling_price_overridden']) ? 1 : 0,
+                'price_jump_enabled' => !empty($data['price_jump_enabled']) ? 1 : 0,
+                'price_jump_base_price' => $data['price_jump_base_price'] ?? null,
+                'price_jump_step' => $data['price_jump_step'] ?? null,
                 'mrp' => $data['mrp'],
                 'gst_rate' => $data['gst_rate'],
                 'is_tax_inclusive' => $data['is_tax_inclusive'] ? 1 : 0,

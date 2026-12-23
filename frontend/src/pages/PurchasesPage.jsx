@@ -33,6 +33,7 @@ import {
 import { fetchSuppliers } from '../services/partyService';
 import { fetchProducts } from '../services/inventoryService';
 import { normalizeApiError } from '../services/api';
+import { executeIdempotentRequest } from '../utils/idempotency';
 import { useToastStore } from '../stores/toastStore';
 import { formatCurrency, formatDate, formatDateTime, formatQuantity } from '../utils/formatters';
 import { getTodayDateStr, isNotFutureDate, isValidDateStr } from '../utils/validators';
@@ -118,6 +119,8 @@ export default function PurchasesPage() {
   const [formOpen, setFormOpen] = useState(false);
   const [editingId, setEditingId] = useState(null);
   const [formSaving, setFormSaving] = useState(false);
+  const submitLockRef = useRef(false);
+  const purchaseKeyRef = useRef(null);
   const [formError, setFormError] = useState('');
   const [supplierSearch, setSupplierSearch] = useState('');
   const [supplierDropdownOpen, setSupplierDropdownOpen] = useState(false);
@@ -382,6 +385,8 @@ export default function PurchasesPage() {
       setFormError('Enter a positive quantity for at least one product or size/colour variant.');
       return;
     }
+    if (submitLockRef.current) return;
+    submitLockRef.current = true;
 
     setFormSaving(true);
     setFormError('');
@@ -402,15 +407,32 @@ export default function PurchasesPage() {
       if (editingId) {
         await updatePurchaseDraft(editingId, payload);
         if (targetStatus === 'received') {
-          await receivePurchase(editingId);
-          addToast({ title: 'Purchase updated and received into inventory', variant: 'success' });
+          const { recoveredMessage } = await executeIdempotentRequest({
+            keyRef: purchaseKeyRef,
+            prefix: 'pur_rcv',
+            fn: (key) => receivePurchase(editingId, key),
+            alreadyCommittedMessage: 'This purchase was already received.',
+          });
+          addToast({
+            title: recoveredMessage || 'Purchase updated and received into inventory',
+            variant: 'success',
+          });
         } else {
           addToast({ title: 'Draft purchase updated', variant: 'success' });
         }
       } else {
-        await createPurchase(payload);
+        const { recoveredMessage } = await executeIdempotentRequest({
+          keyRef: purchaseKeyRef,
+          prefix: 'pur',
+          fn: (key) => createPurchase(payload, key),
+          alreadyCommittedMessage: 'This purchase was already recorded.',
+        });
         addToast({
-          title: targetStatus === 'draft' ? 'Draft purchase saved' : 'Purchase recorded & stock updated',
+          title:
+            recoveredMessage ||
+            (targetStatus === 'draft'
+              ? 'Draft purchase saved'
+              : 'Purchase recorded & stock updated'),
           variant: 'success',
         });
       }
@@ -422,6 +444,7 @@ export default function PurchasesPage() {
     } catch (err) {
       setFormError(normalizeApiError(err).message);
     } finally {
+      submitLockRef.current = false;
       setFormSaving(false);
     }
   };

@@ -10,6 +10,7 @@ use App\Exceptions\ValidationException;
 use App\Http\Request;
 use App\Middleware\AuthMiddleware;
 use App\Models\SettingsRepository;
+use App\Services\AuditService;
 use App\Services\JsonResponse;
 use App\Validators\Validator;
 use finfo;
@@ -23,6 +24,12 @@ final class SettingsController
         $this->repository = $repository ?? new SettingsRepository();
     }
 
+    public function getBusinessProfile(Request $request): void
+    {
+        AuthMiddleware::requireAuth($request);
+        JsonResponse::success('Business profile retrieved.', $this->repository->getBusinessProfile());
+    }
+
     public function getCompany(Request $request): void
     {
         AuthMiddleware::requireRole($request, ['admin']);
@@ -34,6 +41,16 @@ final class SettingsController
         $user = AuthMiddleware::requireRole($request, ['admin']);
         $data = Validator::validate($request->all(), [
             'company_name' => 'required|string|min:1|max:150',
+            'tagline' => 'nullable|string|max:200',
+            'invoice_header_name' => 'nullable|string|max:150',
+            'barcode_footer_text' => 'nullable|string|max:120',
+            'authorized_signatory_label' => 'nullable|string|max:120',
+            'show_barcode_footer' => 'nullable|boolean',
+            'show_invoice_logo' => 'nullable|boolean',
+            'show_business_address' => 'nullable|boolean',
+            'show_contact_details' => 'nullable|boolean',
+            'show_gstin' => 'nullable|boolean',
+            'show_tagline' => 'nullable|boolean',
             'legal_name' => 'nullable|string|max:180',
             'gstin' => 'nullable|gstin',
             'pan' => 'nullable|string|max:20',
@@ -46,10 +63,26 @@ final class SettingsController
             'address_line2' => 'nullable|string|max:255',
             'city' => 'nullable|string|max:100',
             'pincode' => 'nullable|string|max:15',
+            'country' => 'nullable|string|max:100',
         ]);
 
+        $before = $this->repository->getCompanySettings();
         $saved = $this->repository->updateCompanySettings([
-            'company_name' => $data['company_name'],
+            'company_name' => trim((string) $data['company_name']),
+            'tagline' => isset($data['tagline']) && trim((string) $data['tagline']) !== '' ? trim((string) $data['tagline']) : null,
+            'invoice_header_name' => isset($data['invoice_header_name']) && trim((string) $data['invoice_header_name']) !== '' ? trim((string) $data['invoice_header_name']) : null,
+            'barcode_footer_text' => array_key_exists('barcode_footer_text', $data)
+                ? (trim((string) ($data['barcode_footer_text'] ?? '')) !== '' ? trim((string) $data['barcode_footer_text']) : '')
+                : ($before['barcode_footer_text'] ?? 'SIMRAN COLLECTION'),
+            'authorized_signatory_label' => array_key_exists('authorized_signatory_label', $data)
+                ? trim((string) ($data['authorized_signatory_label'] ?? ''))
+                : ($before['authorized_signatory_label'] ?? 'Authorized Signatory'),
+            'show_barcode_footer' => array_key_exists('show_barcode_footer', $data) ? (bool) $data['show_barcode_footer'] : ($before['show_barcode_footer'] ?? true),
+            'show_invoice_logo' => array_key_exists('show_invoice_logo', $data) ? (bool) $data['show_invoice_logo'] : ($before['show_invoice_logo'] ?? true),
+            'show_business_address' => array_key_exists('show_business_address', $data) ? (bool) $data['show_business_address'] : ($before['show_business_address'] ?? true),
+            'show_contact_details' => array_key_exists('show_contact_details', $data) ? (bool) $data['show_contact_details'] : ($before['show_contact_details'] ?? true),
+            'show_gstin' => array_key_exists('show_gstin', $data) ? (bool) $data['show_gstin'] : ($before['show_gstin'] ?? true),
+            'show_tagline' => array_key_exists('show_tagline', $data) ? (bool) $data['show_tagline'] : ($before['show_tagline'] ?? true),
             'legal_name' => $data['legal_name'] ?? null,
             'gstin' => !empty($data['gstin']) ? strtoupper($data['gstin']) : null,
             'pan' => !empty($data['pan']) ? strtoupper($data['pan']) : null,
@@ -62,7 +95,18 @@ final class SettingsController
             'address_line2' => $data['address_line2'] ?? null,
             'city' => $data['city'] ?? null,
             'pincode' => $data['pincode'] ?? null,
+            'country' => isset($data['country']) && trim((string) $data['country']) !== '' ? trim((string) $data['country']) : 'India',
         ], (int) $user['id']);
+
+        AuditService::log(
+            'settings.updated',
+            'company_settings',
+            isset($saved['id']) ? (int) $saved['id'] : null,
+            'Updated centralized business profile settings.',
+            $before,
+            $saved,
+            (string) ($user['username'] ?? $user['id'])
+        );
 
         JsonResponse::success('Company profile updated.', $saved);
     }

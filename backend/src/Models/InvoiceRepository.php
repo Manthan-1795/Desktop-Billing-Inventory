@@ -44,6 +44,20 @@ final class InvoiceRepository extends BaseRepository
             $params['payment_status'] = $filters['payment_status'];
         }
 
+        if (!empty($filters['return_status'])) {
+            $soldExpr = '(SELECT COALESCE(SUM(ii_rs.quantity), 0) FROM invoice_items ii_rs WHERE ii_rs.invoice_id = i.id)';
+            $retExpr = '(SELECT COALESCE(SUM(sri_rs.quantity), 0) FROM sales_return_items sri_rs INNER JOIN sales_returns sr_rs ON sr_rs.id = sri_rs.sales_return_id WHERE sr_rs.invoice_id = i.id)';
+            if ($filters['return_status'] === 'none') {
+                $where[] = "{$retExpr} <= 0";
+            } elseif ($filters['return_status'] === 'partial') {
+                $where[] = "{$retExpr} > 0 AND {$retExpr} < {$soldExpr}";
+            } elseif ($filters['return_status'] === 'full') {
+                $where[] = "{$soldExpr} > 0 AND {$retExpr} >= {$soldExpr}";
+            } elseif ($filters['return_status'] === 'returned') {
+                $where[] = "{$retExpr} > 0";
+            }
+        }
+
         if (!empty($filters['date_from'])) {
             $where[] = 'i.invoice_date >= :date_from';
             $params['date_from'] = $filters['date_from'];
@@ -97,7 +111,10 @@ final class InvoiceRepository extends BaseRepository
                 i.balance_amount,
                 i.payment_status,
                 i.status,
-                i.created_at
+                i.created_at,
+                COALESCE((SELECT SUM(sr.total_amount) FROM sales_returns sr WHERE sr.invoice_id = i.id), 0) AS returned_amount,
+                COALESCE((SELECT SUM(ii_q.quantity) FROM invoice_items ii_q WHERE ii_q.invoice_id = i.id), 0) AS sold_quantity,
+                COALESCE((SELECT SUM(sri_q.quantity) FROM sales_return_items sri_q INNER JOIN sales_returns sr_q ON sr_q.id = sri_q.sales_return_id WHERE sr_q.invoice_id = i.id), 0) AS returned_quantity
              FROM invoices i
              LEFT JOIN customers c ON c.id = i.customer_id
              {$whereSql}
@@ -105,6 +122,23 @@ final class InvoiceRepository extends BaseRepository
              LIMIT {$perPage} OFFSET {$offset}",
             $params
         );
+
+        foreach ($items as &$row) {
+            $soldQty = (float) ($row['sold_quantity'] ?? 0);
+            $retQty = (float) ($row['returned_quantity'] ?? 0);
+            $retAmt = (float) ($row['returned_amount'] ?? 0);
+            $totAmt = (float) ($row['total_amount'] ?? 0);
+            if ($retQty <= 0.0001 && $retAmt <= 0.001) {
+                $row['return_status'] = 'none';
+            } elseif ($soldQty > 0 && $retQty >= ($soldQty - 0.0001)) {
+                $row['return_status'] = 'full';
+            } else {
+                $row['return_status'] = 'partial';
+            }
+            $row['returned_amount'] = number_format($retAmt, 2, '.', '');
+            $row['net_total_amount'] = number_format(max(0, $totAmt - $retAmt), 2, '.', '');
+        }
+        unset($row);
 
         return [
             'items' => $items,
@@ -144,7 +178,17 @@ final class InvoiceRepository extends BaseRepository
     public function getItems(int $invoiceId): array
     {
         return $this->fetchAll(
-            'SELECT * FROM invoice_items WHERE invoice_id = :invoice_id ORDER BY id ASC',
+            'SELECT
+                ii.*,
+                COALESCE((
+                    SELECT SUM(sri.quantity)
+                    FROM sales_return_items sri
+                    INNER JOIN sales_returns sr ON sr.id = sri.sales_return_id
+                    WHERE sri.invoice_item_id = ii.id
+                ), 0) AS returned_quantity
+             FROM invoice_items ii
+             WHERE ii.invoice_id = :invoice_id
+             ORDER BY ii.id ASC',
             ['invoice_id' => $invoiceId]
         );
     }
@@ -173,6 +217,48 @@ final class InvoiceRepository extends BaseRepository
             'SELECT * FROM payments WHERE invoice_id = :invoice_id ORDER BY payment_date DESC, id DESC',
             ['invoice_id' => $invoiceId]
         );
+    }
+
+    /**
+     * @return list<array<string, mixed>>
+     */
+    public function getSalesReturns(int $invoiceId): array
+    {
+        $returns = $this->fetchAll(
+            'SELECT * FROM sales_returns WHERE invoice_id = :invoice_id ORDER BY return_date DESC, id DESC',
+            ['invoice_id' => $invoiceId]
+        );
+        if ($returns === []) {
+            return [];
+        }
+
+        $returnIds = array_map(static fn (array $r): int => (int) $r['id'], $returns);
+        $placeholders = implode(',', array_fill(0, count($returnIds), '?'));
+        $items = $this->fetchAll(
+            "SELECT
+                sri.*,
+                ii.product_name,
+                ii.sku,
+                ii.size_snapshot,
+                ii.colour_snapshot,
+                ii.unit_short_name
+             FROM sales_return_items sri
+             INNER JOIN invoice_items ii ON ii.id = sri.invoice_item_id
+             WHERE sri.sales_return_id IN ({$placeholders})
+             ORDER BY sri.id ASC",
+            $returnIds
+        );
+
+        $byReturn = [];
+        foreach ($items as $it) {
+            $byReturn[(int) $it['sales_return_id']][] = $it;
+        }
+        foreach ($returns as &$ret) {
+            $ret['items'] = $byReturn[(int) $ret['id']] ?? [];
+        }
+        unset($ret);
+
+        return $returns;
     }
 
     public function countCompletedPaymentsOrReturns(int $invoiceId): int
@@ -230,13 +316,13 @@ final class InvoiceRepository extends BaseRepository
                 customer_name_snapshot, customer_gstin_snapshot, customer_state_code_snapshot,
                 subtotal, discount_type, discount_value, discount_amount, taxable_amount,
                 cgst_amount, sgst_amount, igst_amount, round_off, total_amount,
-                paid_amount, balance_amount, payment_status, status, notes
+                paid_amount, balance_amount, payment_status, status, notes, business_profile_snapshot
              ) VALUES (
                 :customer_id, :invoice_number, :invoice_date, :due_date, :supply_type, :is_tax_inclusive,
                 :customer_name_snapshot, :customer_gstin_snapshot, :customer_state_code_snapshot,
                 :subtotal, :discount_type, :discount_value, :discount_amount, :taxable_amount,
                 :cgst_amount, :sgst_amount, :igst_amount, :round_off, :total_amount,
-                0.00, :balance_amount, :payment_status, :status, :notes
+                0.00, :balance_amount, :payment_status, :status, :notes, :business_profile_snapshot
              )',
             [
                 'customer_id' => $data['customer_id'],
@@ -262,6 +348,7 @@ final class InvoiceRepository extends BaseRepository
                 'payment_status' => 'unpaid',
                 'status' => $data['status'],
                 'notes' => $data['notes'],
+                'business_profile_snapshot' => $data['business_profile_snapshot'] ?? null,
             ]
         );
         return (int) $this->db()->lastInsertId();

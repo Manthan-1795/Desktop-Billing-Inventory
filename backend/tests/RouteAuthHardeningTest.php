@@ -13,6 +13,11 @@ use App\Routes\Router;
 use App\Services\AuthService;
 
 Env::load(dirname(__DIR__));
+$tmpRoot = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'dbi_rah_' . uniqid();
+$_ENV['APP_SESSION_DIR'] = $tmpRoot . DIRECTORY_SEPARATOR . 'sessions';
+$_ENV['APP_CONFIG_DIR'] = $tmpRoot . DIRECTORY_SEPARATOR . 'config';
+$_ENV['APP_ASSETS_DIR'] = $tmpRoot . DIRECTORY_SEPARATOR . 'assets';
+$_ENV['APP_BACKUP_DIR'] = $tmpRoot . DIRECTORY_SEPARATOR . 'backups';
 
 $passed = 0;
 $failed = 0;

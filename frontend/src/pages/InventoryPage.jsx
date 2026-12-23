@@ -34,6 +34,7 @@ import {
 } from '../services/inventoryService';
 import { CLOTHING_COLOURS, CLOTHING_SIZES, formatVariantLabel, getColourHex } from '../utils/clothingVariants';
 import { normalizeApiError } from '../services/api';
+import { executeIdempotentRequest } from '../utils/idempotency';
 import { useToastStore } from '../stores/toastStore';
 import { formatCurrency, formatDateTime, formatQuantity } from '../utils/formatters';
 import { getTodayDateStr } from '../utils/validators';
@@ -72,6 +73,8 @@ export default function InventoryPage() {
     notes: '',
   });
   const [adjSaving, setAdjSaving] = useState(false);
+  const adjLockRef = useRef(false);
+  const adjKeyRef = useRef(null);
   const [adjError, setAdjError] = useState('');
   const [prodSearch, setProdSearch] = useState('');
   const [prodDropdownOpen, setProdDropdownOpen] = useState(false);
@@ -203,22 +206,34 @@ export default function InventoryPage() {
       setAdjError('Please select a product and enter a whole positive quantity.');
       return;
     }
+    if (adjLockRef.current) return;
+    adjLockRef.current = true;
     setAdjSaving(true);
     setAdjError('');
     try {
-      await createStockAdjustment({
-        ...adjForm,
-        product_id: Number(adjForm.product_id),
-        variant_id: adjForm.variant_id ? Number(adjForm.variant_id) : undefined,
-        quantity: adjQtyNum,
+      const { recoveredMessage } = await executeIdempotentRequest({
+        keyRef: adjKeyRef,
+        prefix: 'adj',
+        fn: (key) =>
+          createStockAdjustment(
+            {
+              ...adjForm,
+              product_id: Number(adjForm.product_id),
+              variant_id: adjForm.variant_id ? Number(adjForm.variant_id) : undefined,
+              quantity: adjQtyNum,
+            },
+            key
+          ),
+        alreadyCommittedMessage: 'This stock adjustment was already recorded.',
       });
-      addToast({ title: 'Stock adjustment recorded', variant: 'success' });
+      addToast({ title: recoveredMessage || 'Stock adjustment recorded', variant: 'success' });
       setAdjOpen(false);
       loadData();
       window.dispatchEvent(new Event('inventory-updated'));
     } catch (err) {
       setAdjError(normalizeApiError(err).message);
     } finally {
+      adjLockRef.current = false;
       setAdjSaving(false);
     }
   };

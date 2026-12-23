@@ -9,7 +9,7 @@ final class ProductVariantRepository extends BaseRepository
     public function findByProductId(int $productId): array
     {
         return $this->fetchAll(
-            'SELECT id, product_id, size, colour, colour_hex, variant_sku, cost_price, profit_percent, selling_price, is_selling_price_overridden, mrp, current_stock, min_stock_level, is_active, created_at, updated_at
+            'SELECT id, product_id, size, colour, colour_hex, variant_sku, barcode, cost_price, profit_percent, selling_price, is_selling_price_overridden, mrp, current_stock, min_stock_level, is_active, created_at, updated_at
              FROM product_variants
              WHERE product_id = :product_id
              ORDER BY (size = \'Default\') DESC, size ASC, colour ASC',
@@ -28,7 +28,7 @@ final class ProductVariantRepository extends BaseRepository
         }
         $placeholders = implode(',', array_fill(0, count($productIds), '?'));
         $rows = $this->fetchAll(
-            "SELECT id, product_id, size, colour, colour_hex, variant_sku, cost_price, profit_percent, selling_price, is_selling_price_overridden, mrp, current_stock, min_stock_level, is_active
+            "SELECT id, product_id, size, colour, colour_hex, variant_sku, barcode, cost_price, profit_percent, selling_price, is_selling_price_overridden, mrp, current_stock, min_stock_level, is_active
              FROM product_variants
              WHERE product_id IN ({$placeholders})
              ORDER BY (size = 'Default') DESC, size ASC, colour ASC",
@@ -93,13 +93,61 @@ final class ProductVariantRepository extends BaseRepository
         );
     }
 
+    public function findByBarcode(string $barcode): ?array
+    {
+        return $this->fetchOne(
+            'SELECT
+                pv.id AS variant_id,
+                pv.product_id,
+                p.name AS product_name,
+                p.sku,
+                p.image_path,
+                pv.barcode,
+                pv.variant_sku,
+                pv.size,
+                pv.colour,
+                pv.colour_hex,
+                pv.current_stock,
+                pv.min_stock_level,
+                pv.is_active,
+                p.is_active AS product_is_active,
+                COALESCE(pv.mrp, p.mrp) AS mrp,
+                COALESCE(pv.selling_price, p.selling_price) AS selling_price,
+                p.gst_rate,
+                p.tax_type,
+                p.is_tax_inclusive,
+                u.short_name AS unit_short_name
+             FROM product_variants pv
+             INNER JOIN products p ON p.id = pv.product_id
+             INNER JOIN units u ON u.id = p.unit_id
+             WHERE pv.barcode = :barcode
+             LIMIT 1',
+            ['barcode' => $barcode]
+        );
+    }
+
+    public function allocateNextBarcode(): string
+    {
+        $pdo = $this->db();
+        $row = $this->fetchOne('SELECT next_val FROM barcode_sequences WHERE id = 1 FOR UPDATE');
+        if ($row === null) {
+            $pdo->exec('INSERT IGNORE INTO barcode_sequences (id, next_val) VALUES (1, 1)');
+            $row = $this->fetchOne('SELECT next_val FROM barcode_sequences WHERE id = 1 FOR UPDATE');
+        }
+        $nextVal = max(1, (int) ($row['next_val'] ?? 1));
+        $code = sprintf('BC%06d', $nextVal);
+        $this->execute('UPDATE barcode_sequences SET next_val = :nv WHERE id = 1', ['nv' => $nextVal + 1]);
+        return $code;
+    }
+
     public function create(array $data): int
     {
+        $barcode = !empty($data['barcode']) ? trim((string) $data['barcode']) : $this->allocateNextBarcode();
         $this->execute(
             'INSERT INTO product_variants (
-                product_id, size, colour, colour_hex, variant_sku, cost_price, profit_percent, selling_price, is_selling_price_overridden, mrp, current_stock, min_stock_level, is_active
+                product_id, size, colour, colour_hex, variant_sku, barcode, cost_price, profit_percent, selling_price, is_selling_price_overridden, mrp, current_stock, min_stock_level, is_active
              ) VALUES (
-                :product_id, :size, :colour, :colour_hex, :variant_sku, :cost_price, :profit_percent, :selling_price, :is_selling_price_overridden, :mrp, :current_stock, :min_stock_level, :is_active
+                :product_id, :size, :colour, :colour_hex, :variant_sku, :barcode, :cost_price, :profit_percent, :selling_price, :is_selling_price_overridden, :mrp, :current_stock, :min_stock_level, :is_active
              )',
             [
                 'product_id' => $data['product_id'],
@@ -107,6 +155,7 @@ final class ProductVariantRepository extends BaseRepository
                 'colour' => $data['colour'],
                 'colour_hex' => $data['colour_hex'] ?? null,
                 'variant_sku' => $data['variant_sku'] ?? null,
+                'barcode' => $barcode,
                 'cost_price' => $data['cost_price'] ?? null,
                 'profit_percent' => $data['profit_percent'] ?? null,
                 'selling_price' => $data['selling_price'] ?? null,
@@ -243,6 +292,7 @@ final class ProductVariantRepository extends BaseRepository
                 pv.colour,
                 pv.colour_hex,
                 pv.variant_sku,
+                pv.barcode,
                 COALESCE(pv.cost_price, p.cost_price) AS cost_price,
                 COALESCE(pv.selling_price, p.selling_price) AS selling_price,
                 pv.current_stock,

@@ -297,6 +297,14 @@ final class BackupService
                 'pre_restore_backup' => $preRestore['filename'],
                 'verified_tables' => $tableCount,
             ]);
+            AuditService::log(
+                'backup.restored',
+                'backup',
+                null,
+                "Database & assets restored from {$sourceLabel} ({$tableCount} tables)",
+                null,
+                ['restored_from' => $sourceLabel, 'pre_restore_backup' => $preRestore['filename']]
+            );
 
             return [
                 'restored_from' => $sourceLabel,
@@ -708,6 +716,11 @@ final class BackupService
             }
         }
 
+        $appPrefsFile = SettingsRepository::getConfigDirectory() . DIRECTORY_SEPARATOR . 'app_preferences.json';
+        if (is_file($appPrefsFile)) {
+            $entries[] = ['path' => $appPrefsFile, 'name' => 'config/app_preferences.json'];
+        }
+
         if ($entries === []) {
             return;
         }
@@ -759,6 +772,14 @@ final class BackupService
         if ($realBase !== false) {
             $targetDirs['logos'] = $realBase;
         }
+        $configDir = SettingsRepository::getConfigDirectory();
+        if (!is_dir($configDir)) {
+            @mkdir($configDir, 0775, true);
+        }
+        $realConfigDir = realpath($configDir);
+        if ($realConfigDir !== false) {
+            $targetDirs['config'] = $realConfigDir;
+        }
 
         $restoredCount = 0;
         $restoredLogos = [];
@@ -780,6 +801,8 @@ final class BackupService
                 $folder = 'documents';
             } elseif (str_starts_with($normalizedEntry, 'logos/')) {
                 $folder = 'logos';
+            } elseif ($normalizedEntry === 'config/app_preferences.json') {
+                $folder = 'config';
             }
             if ($folder === null || !isset($targetDirs[$folder])) {
                 continue;
@@ -852,6 +875,18 @@ final class BackupService
             }
         }
 
+        $srcConfig = $assetsDir . DIRECTORY_SEPARATOR . 'config' . DIRECTORY_SEPARATOR . 'app_preferences.json';
+        if (is_file($srcConfig)) {
+            $configDir = SettingsRepository::getConfigDirectory();
+            if (!is_dir($configDir)) {
+                @mkdir($configDir, 0775, true);
+            }
+            $realConfigDir = realpath($configDir);
+            if ($realConfigDir !== false && @copy($srcConfig, $realConfigDir . DIRECTORY_SEPARATOR . 'app_preferences.json')) {
+                $restoredCount++;
+            }
+        }
+
         $this->rebindRestoredCompanyLogoPath($restoredLogos);
         return $restoredCount;
     }
@@ -892,7 +927,7 @@ final class BackupService
         }
 
         $ext = strtolower(pathinfo($originalName, PATHINFO_EXTENSION));
-        $assetCounts = ['products' => 0, 'documents' => 0, 'logos' => 0];
+        $assetCounts = ['products' => 0, 'documents' => 0, 'logos' => 0, 'config' => 0];
 
         if ($ext === 'zip') {
             if (!class_exists(ZipArchive::class)) {
@@ -940,6 +975,8 @@ final class BackupService
                     $folder = 'documents';
                 } elseif (is_string($sub) && str_starts_with($sub, 'logos/')) {
                     $folder = 'logos';
+                } elseif ($sub === 'config/app_preferences.json') {
+                    $folder = 'config';
                 }
                 if ($folder !== null) {
                     $base = basename($sub);

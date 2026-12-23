@@ -50,9 +50,32 @@ final class InvoiceService
             throw new NotFoundException('Invoice not found.');
         }
 
-        $invoice['items'] = $this->invoices->getItems($id);
+        $items = $this->invoices->getItems($id);
+        $salesReturns = $this->invoices->getSalesReturns($id);
+
+        $soldQty = 0.0;
+        $returnedQty = 0.0;
+        foreach ($items as $it) {
+            $soldQty += (float) ($it['quantity'] ?? 0);
+            $returnedQty += (float) ($it['returned_quantity'] ?? 0);
+        }
+        $returnedAmount = 0.0;
+        foreach ($salesReturns as $sr) {
+            $returnedAmount += (float) ($sr['total_amount'] ?? 0);
+        }
+
+        $returnStatus = 'none';
+        if ($returnedQty > 0.0001 || $returnedAmount > 0.001) {
+            $returnStatus = ($soldQty > 0 && $returnedQty >= ($soldQty - 0.0001)) ? 'full' : 'partial';
+        }
+
+        $invoice['items'] = $items;
         $invoice['stock_movements'] = $this->invoices->getMovements($id);
         $invoice['payments'] = $this->invoices->getPayments($id);
+        $invoice['sales_returns'] = $salesReturns;
+        $invoice['returned_amount'] = number_format($returnedAmount, 2, '.', '');
+        $invoice['net_total_amount'] = number_format(max(0, (float) $invoice['total_amount'] - $returnedAmount), 2, '.', '');
+        $invoice['return_status'] = $returnStatus;
 
         return $invoice;
     }
@@ -123,6 +146,7 @@ final class InvoiceService
                 'total_amount' => $calc['total_amount'],
                 'status' => $status,
                 'notes' => $data['notes'] ?? null,
+                'business_profile_snapshot' => $this->buildBusinessProfileSnapshot(),
             ]);
 
             foreach ($preparedItems as $item) {
@@ -136,7 +160,16 @@ final class InvoiceService
             return $id;
         });
 
-        return $this->getDetail($invoiceId);
+        $detail = $this->getDetail($invoiceId);
+        AuditService::log(
+            'invoice.created',
+            'invoice',
+            $invoiceId,
+            "Invoice {$detail['invoice_number']} ({$detail['status']}) created for {$detail['customer_name_snapshot']} — Total ₹{$detail['total_amount']}",
+            null,
+            ['invoice_number' => $detail['invoice_number'], 'status' => $detail['status'], 'total_amount' => $detail['total_amount']]
+        );
+        return $detail;
     }
 
     public function updateDraft(int $id, array $data): array
@@ -241,7 +274,16 @@ final class InvoiceService
             $this->invoices->markFinalized($id, $invoiceNumber);
         });
 
-        return $this->getDetail($id);
+        $detail = $this->getDetail($id);
+        AuditService::log(
+            'invoice.finalized',
+            'invoice',
+            $id,
+            "Draft finalized as {$detail['invoice_number']} — Total ₹{$detail['total_amount']}",
+            ['status' => 'draft'],
+            ['invoice_number' => $detail['invoice_number'], 'status' => 'finalized', 'total_amount' => $detail['total_amount']]
+        );
+        return $detail;
     }
 
     public function cancel(int $id, ?string $reason = null): array
@@ -307,7 +349,16 @@ final class InvoiceService
             $this->invoices->markCancelled($id, $reason);
         });
 
-        return $this->getDetail($id);
+        $detail = $this->getDetail($id);
+        AuditService::log(
+            'invoice.cancelled',
+            'invoice',
+            $id,
+            "Invoice {$detail['invoice_number']} cancelled",
+            null,
+            ['status' => 'cancelled', 'cancel_reason' => $reason]
+        );
+        return $detail;
     }
 
     /**
@@ -503,6 +554,47 @@ final class InvoiceService
         }
 
         return 'intra_state';
+    }
+
+    private function buildBusinessProfileSnapshot(): string
+    {
+        $company = $this->invoices->getCompanySettings();
+        $invoiceSettings = $this->invoices->getInvoiceSettings();
+        $snapshot = [
+            'company_name' => $company['company_name'] ?? 'SIMRAN COLLECTION',
+            'invoice_header_name' => $company['invoice_header_name'] ?? null,
+            'authorized_signatory_label' => array_key_exists('authorized_signatory_label', $company) && $company['authorized_signatory_label'] !== null
+                ? (string) $company['authorized_signatory_label']
+                : 'Authorized Signatory',
+            'tagline' => $company['tagline'] ?? null,
+            'legal_name' => $company['legal_name'] ?? null,
+            'gstin' => $company['gstin'] ?? null,
+            'pan' => $company['pan'] ?? null,
+            'state_name' => $company['state_name'] ?? null,
+            'state_code' => $company['state_code'] ?? null,
+            'phone' => $company['phone'] ?? null,
+            'email' => $company['email'] ?? null,
+            'website' => $company['website'] ?? null,
+            'address_line1' => $company['address_line1'] ?? null,
+            'address_line2' => $company['address_line2'] ?? null,
+            'city' => $company['city'] ?? null,
+            'pincode' => $company['pincode'] ?? null,
+            'country' => $company['country'] ?? 'India',
+            'logo_path' => $company['logo_path'] ?? null,
+            'show_invoice_logo' => array_key_exists('show_invoice_logo', $company) ? (bool) (int) $company['show_invoice_logo'] : true,
+            'show_business_address' => array_key_exists('show_business_address', $company) ? (bool) (int) $company['show_business_address'] : true,
+            'show_contact_details' => array_key_exists('show_contact_details', $company) ? (bool) (int) $company['show_contact_details'] : true,
+            'show_gstin' => array_key_exists('show_gstin', $company) ? (bool) (int) $company['show_gstin'] : true,
+            'show_tagline' => array_key_exists('show_tagline', $company) ? (bool) (int) $company['show_tagline'] : true,
+            'footer_note' => $invoiceSettings['footer_note'] ?? null,
+            'terms_and_conditions' => $invoiceSettings['terms_and_conditions'] ?? null,
+            'bank_name' => $invoiceSettings['bank_name'] ?? null,
+            'bank_account_number' => $invoiceSettings['bank_account_number'] ?? null,
+            'bank_ifsc' => $invoiceSettings['bank_ifsc'] ?? null,
+            'upi_id' => $invoiceSettings['upi_id'] ?? null,
+        ];
+
+        return json_encode($snapshot, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) ?: '{}';
     }
 
     private function toMilliUnits(string $value): int

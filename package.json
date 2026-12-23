@@ -12,7 +12,9 @@
     "build:frontend": "npm --prefix frontend run build",
     "build": "npm run build:frontend",
     "pack:prepare": "node scripts/prepare-runtime.mjs",
-    "dist:win": "npm run build && npm run pack:prepare && electron-builder --win nsis --x64"
+    "build:clean": "node scripts/clean-build.mjs",
+    "build:verify": "node scripts/verify-dist.mjs",
+    "dist:win": "npm run build:clean && npm run build && npm run build:verify && npm run pack:prepare && electron-builder --win nsis --x64"
   },
   "build": {
     "appId": "com.desktopbilling.inventory",

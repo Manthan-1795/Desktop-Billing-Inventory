@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use App\Controllers\AuditController;
 use App\Controllers\AuthController;
 use App\Controllers\BackupController;
 use App\Controllers\CategoryController;
@@ -9,6 +10,7 @@ use App\Controllers\CustomerController;
 use App\Controllers\DashboardController;
 use App\Controllers\ExpenseController;
 use App\Controllers\HealthController;
+use App\Controllers\IdempotencyController;
 use App\Controllers\InventoryController;
 use App\Controllers\InvoiceController;
 use App\Controllers\PaymentController;
@@ -22,9 +24,13 @@ use App\Controllers\UnitController;
 use App\Http\Request;
 use App\Middleware\AuthMiddleware;
 use App\Routes\Router;
+use App\Services\IdempotencyService;
 
 return static function (Router $router): void {
     $healthController = new HealthController();
+    $auditController = new AuditController();
+    $idempotencyController = new IdempotencyController();
+    $idempotencyService = new IdempotencyService();
     $dashboardController = new DashboardController();
     $categoryController = new CategoryController();
     $unitController = new UnitController();
@@ -49,6 +55,9 @@ return static function (Router $router): void {
     // Versioned API v1 routes
     $router->group('/api/v1', static function (Router $v1) use (
         $healthController,
+        $auditController,
+        $idempotencyController,
+        $idempotencyService,
         $dashboardController,
         $categoryController,
         $unitController,
@@ -81,6 +90,16 @@ return static function (Router $router): void {
             };
         };
 
+        $idempotent = static function (callable $handler) use ($idempotencyService): callable {
+            return static function (Request $request) use ($handler, $idempotencyService): void {
+                AuthMiddleware::requireAuth($request);
+                $idempotencyService->execute($request, $handler);
+            };
+        };
+
+        $v1->get('/idempotency/{key}', $auth([$idempotencyController, 'show']));
+        $v1->get('/audit-logs', $auth([$auditController, 'index']));
+
         $v1->post('/auth/logout', $auth([$authController, 'logout']));
         $v1->get('/dashboard', $auth([$dashboardController, 'index']));
 
@@ -100,7 +119,8 @@ return static function (Router $router): void {
         // Products
         $v1->get('/products', $auth([$productController, 'index']));
         $v1->get('/products/next-sku', $auth([$productController, 'nextSku']));
-        $v1->post('/products', $auth([$productController, 'store']));
+        $v1->get('/products/barcode/{code}', $auth([$productController, 'lookupByBarcode']));
+        $v1->post('/products', $idempotent([$productController, 'store']));
         $v1->get('/products/{id:\d+}', $auth([$productController, 'show']));
         $v1->put('/products/{id:\d+}', $auth([$productController, 'update']));
         $v1->delete('/products/{id:\d+}', $auth([$productController, 'destroy']));
@@ -121,7 +141,8 @@ return static function (Router $router): void {
         $v1->get('/inventory/variants', $auth([$inventoryController, 'variants']));
         $v1->patch('/inventory/variants/{id:\d+}/min-stock', $auth([$inventoryController, 'updateVariantMinStock']));
         $v1->get('/inventory/movements', $auth([$inventoryController, 'movements']));
-        $v1->post('/inventory/adjustments', $auth([$inventoryController, 'storeAdjustment']));
+        $v1->get('/inventory/reconcile', $auth([$inventoryController, 'reconcile']));
+        $v1->post('/inventory/adjustments', $idempotent([$inventoryController, 'storeAdjustment']));
 
         // Customers
         $v1->get('/customers', $auth([$customerController, 'index']));
@@ -139,46 +160,46 @@ return static function (Router $router): void {
 
         // Purchases
         $v1->get('/purchases', $auth([$purchaseController, 'index']));
-        $v1->post('/purchases', $auth([$purchaseController, 'store']));
+        $v1->post('/purchases', $idempotent([$purchaseController, 'store']));
         $v1->get('/purchases/{id:\d+}', $auth([$purchaseController, 'show']));
         $v1->put('/purchases/{id:\d+}', $auth([$purchaseController, 'update']));
-        $v1->patch('/purchases/{id:\d+}/receive', $auth([$purchaseController, 'receive']));
-        $v1->patch('/purchases/{id:\d+}/cancel', $auth([$purchaseController, 'cancel']));
+        $v1->patch('/purchases/{id:\d+}/receive', $idempotent([$purchaseController, 'receive']));
+        $v1->patch('/purchases/{id:\d+}/cancel', $idempotent([$purchaseController, 'cancel']));
 
         // Invoices & Billing
         $v1->get('/invoices', $auth([$invoiceController, 'index']));
-        $v1->post('/invoices', $auth([$invoiceController, 'store']));
+        $v1->post('/invoices', $idempotent([$invoiceController, 'store']));
         $v1->get('/invoices/{id:\d+}', $auth([$invoiceController, 'show']));
         $v1->put('/invoices/{id:\d+}', $auth([$invoiceController, 'update']));
-        $v1->patch('/invoices/{id:\d+}/finalize', $auth([$invoiceController, 'finalize']));
-        $v1->patch('/invoices/{id:\d+}/cancel', $auth([$invoiceController, 'cancel']));
+        $v1->patch('/invoices/{id:\d+}/finalize', $idempotent([$invoiceController, 'finalize']));
+        $v1->patch('/invoices/{id:\d+}/cancel', $idempotent([$invoiceController, 'cancel']));
         $v1->get('/invoices/{id:\d+}/pdf', $auth([$invoiceController, 'pdf']));
         $v1->get('/invoices/{id:\d+}/print', $auth([$invoiceController, 'printHtml']));
 
         // Customer & Supplier Payments
         $v1->get('/payments', $auth([$paymentController, 'indexCustomer']));
-        $v1->post('/payments', $auth([$paymentController, 'storeCustomer']));
+        $v1->post('/payments', $idempotent([$paymentController, 'storeCustomer']));
         $v1->get('/payments/{id:\d+}', $auth([$paymentController, 'showCustomer']));
-        $v1->patch('/payments/{id:\d+}/reverse', $auth([$paymentController, 'reverseCustomer']));
+        $v1->patch('/payments/{id:\d+}/reverse', $idempotent([$paymentController, 'reverseCustomer']));
 
         $v1->get('/supplier-payments', $auth([$paymentController, 'indexSupplier']));
-        $v1->post('/supplier-payments', $auth([$paymentController, 'storeSupplier']));
+        $v1->post('/supplier-payments', $idempotent([$paymentController, 'storeSupplier']));
         $v1->get('/supplier-payments/{id:\d+}', $auth([$paymentController, 'showSupplier']));
-        $v1->patch('/supplier-payments/{id:\d+}/reverse', $auth([$paymentController, 'reverseSupplier']));
+        $v1->patch('/supplier-payments/{id:\d+}/reverse', $idempotent([$paymentController, 'reverseSupplier']));
 
         // Sales & Purchase Returns
         $v1->get('/sales-returns', $auth([$returnController, 'indexSales']));
-        $v1->post('/sales-returns', $auth([$returnController, 'storeSales']));
+        $v1->post('/sales-returns', $idempotent([$returnController, 'storeSales']));
         $v1->get('/sales-returns/{id:\d+}', $auth([$returnController, 'showSales']));
 
         $v1->get('/purchase-returns', $auth([$returnController, 'indexPurchases']));
-        $v1->post('/purchase-returns', $auth([$returnController, 'storePurchase']));
+        $v1->post('/purchase-returns', $idempotent([$returnController, 'storePurchase']));
         $v1->get('/purchase-returns/{id:\d+}', $auth([$returnController, 'showPurchase']));
 
         // Expenses
         $v1->get('/expense-categories', $auth([$expenseController, 'categories']));
         $v1->get('/expenses', $auth([$expenseController, 'index']));
-        $v1->post('/expenses', $auth([$expenseController, 'store']));
+        $v1->post('/expenses', $idempotent([$expenseController, 'store']));
         $v1->get('/expenses/{id:\d+}', $auth([$expenseController, 'show']));
         $v1->put('/expenses/{id:\d+}', $auth([$expenseController, 'update']));
 
@@ -193,7 +214,8 @@ return static function (Router $router): void {
         $v1->get('/reports/expenses', $auth([$reportController, 'expenses']));
         $v1->get('/reports/{type}/pdf', $auth([$reportController, 'exportPdf']));
 
-        // Settings (Admin Protected)
+        // Settings (Admin Protected writes; Business Profile readable by authenticated users)
+        $v1->get('/settings/business-profile', $auth([$settingsController, 'getBusinessProfile']));
         $v1->get('/settings/company', $auth([$settingsController, 'getCompany']));
         $v1->put('/settings/company', $auth([$settingsController, 'updateCompany']));
         $v1->post('/settings/company/logo', $auth([$settingsController, 'uploadLogo']));

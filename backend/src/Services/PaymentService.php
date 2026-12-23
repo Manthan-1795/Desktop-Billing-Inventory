@@ -97,7 +97,16 @@ final class PaymentService
             return $pid;
         });
 
-        return $this->getCustomerPayment($paymentId);
+        $created = $this->getCustomerPayment($paymentId);
+        AuditService::log(
+            'payment.recorded',
+            'payment',
+            $paymentId,
+            "Customer payment {$created['payment_number']} recorded (₹{$created['amount']} via {$created['payment_method']})",
+            null,
+            ['invoice_id' => $created['invoice_id'], 'amount' => $created['amount'], 'payment_method' => $created['payment_method']]
+        );
+        return $created;
     }
 
     public function reverseCustomerPayment(int $id): array
@@ -121,7 +130,16 @@ final class PaymentService
             }
         });
 
-        return $this->getCustomerPayment($id);
+        $ret = $this->getCustomerPayment($id);
+        AuditService::log(
+            'payment.reversed',
+            'payment',
+            $id,
+            "Customer payment {$ret['payment_number']} reversed (₹{$ret['amount']})",
+            ['status' => 'completed'],
+            ['status' => 'reversed']
+        );
+        return $ret;
     }
 
     public function listSupplierPayments(array $filters): array

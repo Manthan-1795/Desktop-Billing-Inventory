@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Plus, RotateCcw } from 'lucide-react';
 import {
   Badge,
@@ -28,6 +28,7 @@ import {
 import { fetchInvoices } from '../services/invoiceService';
 import { fetchPurchases } from '../services/purchaseService';
 import { normalizeApiError } from '../services/api';
+import { executeIdempotentRequest } from '../utils/idempotency';
 import { useToastStore } from '../stores/toastStore';
 import { formatCurrency, formatDate } from '../utils/formatters';
 import { getTodayDateStr, isNotFutureDate } from '../utils/validators';
@@ -56,6 +57,8 @@ export default function PaymentsPage() {
   const [modalOpen, setModalOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState('');
+  const submitLockRef = useRef(false);
+  const paymentKeyRef = useRef(null);
   const [form, setForm] = useState({
     target_id: '',
     payment_date: getTodayDateStr(),
@@ -132,38 +135,60 @@ export default function PaymentsPage() {
 
   const handleSave = async (e) => {
     e.preventDefault();
+    if (submitLockRef.current) return;
     if (!form.target_id || Number(form.amount || 0) <= 0) {
       setFormError('Select a document and enter a positive payment amount.');
       return;
     }
+    submitLockRef.current = true;
     setSaving(true);
     setFormError('');
     try {
       if (tab === 'customer') {
-        await recordCustomerPayment({
-          invoice_id: Number(form.target_id),
-          payment_date: form.payment_date,
-          amount: Number(form.amount).toFixed(2),
-          payment_method: form.payment_method,
-          reference_number: form.reference_number || null,
-          notes: form.notes || null,
+        const { recoveredMessage } = await executeIdempotentRequest({
+          keyRef: paymentKeyRef,
+          prefix: 'cpay',
+          fn: (key) =>
+            recordCustomerPayment(
+              {
+                invoice_id: Number(form.target_id),
+                payment_date: form.payment_date,
+                amount: Number(form.amount).toFixed(2),
+                payment_method: form.payment_method,
+                reference_number: form.reference_number || null,
+                notes: form.notes || null,
+              },
+              key
+            ),
+          alreadyCommittedMessage: 'This payment was already recorded.',
         });
+        addToast({ title: recoveredMessage || 'Payment recorded', variant: 'success' });
       } else {
-        await recordSupplierPayment({
-          purchase_id: Number(form.target_id),
-          payment_date: form.payment_date,
-          amount: Number(form.amount).toFixed(2),
-          payment_method: form.payment_method,
-          reference_number: form.reference_number || null,
-          notes: form.notes || null,
+        const { recoveredMessage } = await executeIdempotentRequest({
+          keyRef: paymentKeyRef,
+          prefix: 'spay',
+          fn: (key) =>
+            recordSupplierPayment(
+              {
+                purchase_id: Number(form.target_id),
+                payment_date: form.payment_date,
+                amount: Number(form.amount).toFixed(2),
+                payment_method: form.payment_method,
+                reference_number: form.reference_number || null,
+                notes: form.notes || null,
+              },
+              key
+            ),
+          alreadyCommittedMessage: 'This payment was already recorded.',
         });
+        addToast({ title: recoveredMessage || 'Payment recorded', variant: 'success' });
       }
-      addToast({ title: 'Payment recorded', variant: 'success' });
       setModalOpen(false);
       loadData();
     } catch (err) {
       setFormError(normalizeApiError(err).message);
     } finally {
+      submitLockRef.current = false;
       setSaving(false);
     }
   };

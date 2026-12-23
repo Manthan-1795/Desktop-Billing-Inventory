@@ -26,6 +26,7 @@ import {
 import { fetchInvoiceDetail, fetchInvoices } from '../services/invoiceService';
 import { fetchPurchaseDetail, fetchPurchases } from '../services/purchaseService';
 import { normalizeApiError } from '../services/api';
+import { executeIdempotentRequest } from '../utils/idempotency';
 import { useToastStore } from '../stores/toastStore';
 import { formatCurrency, formatDate, formatQuantity } from '../utils/formatters';
 import { getTodayDateStr } from '../utils/validators';
@@ -51,6 +52,8 @@ export default function ReturnsPage() {
   const [reason, setReason] = useState('');
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState('');
+  const submitLockRef = useRef(false);
+  const returnKeyRef = useRef(null);
 
   const [detailOpen, setDetailOpen] = useState(false);
   const [detail, setDetail] = useState(null);
@@ -93,16 +96,22 @@ export default function ReturnsPage() {
     }
     const d = tab === 'sales' ? await fetchInvoiceDetail(docId) : await fetchPurchaseDetail(docId);
     setReturnItems(
-      (d?.items || []).map((it) => ({
-        item_id: it.id,
-        product_name: it.product_name,
-        size_snapshot: it.size_snapshot,
-        colour_snapshot: it.colour_snapshot,
-        max_qty: Number(it.quantity),
-        return_qty: '0',
-        restock: true,
-        unit_short_name: it.unit_short_name,
-      }))
+      (d?.items || []).map((it) => {
+        const origQty = Number(it.quantity);
+        const alreadyReturned = tab === 'sales' ? Number(it.returned_quantity || 0) : 0;
+        const remaining = Math.max(0, origQty - alreadyReturned);
+        return {
+          item_id: it.id,
+          product_name: it.product_name,
+          size_snapshot: it.size_snapshot,
+          colour_snapshot: it.colour_snapshot,
+          max_qty: remaining,
+          orig_qty: origQty,
+          return_qty: '0',
+          restock: true,
+          unit_short_name: it.unit_short_name,
+        };
+      })
     );
   };
 
@@ -130,6 +139,7 @@ export default function ReturnsPage() {
 
   const handleSave = async (e) => {
     e.preventDefault();
+    if (submitLockRef.current) return;
     const activeItems = returnItems.filter((it) => Number(it.return_qty || 0) > 0);
     if (!selectedDocId || activeItems.length === 0) {
       setFormError('Select a document and enter a positive return quantity for at least one item.');
@@ -142,38 +152,59 @@ export default function ReturnsPage() {
         return;
       }
     }
+    submitLockRef.current = true;
     setSaving(true);
     setFormError('');
     try {
       if (tab === 'sales') {
-        await createSalesReturn({
-          invoice_id: Number(selectedDocId),
-          return_date: returnDate,
-          reason: reason || null,
-          items: activeItems.map((it) => ({
-            invoice_item_id: it.item_id,
-            quantity: Number(it.return_qty),
-            restock: it.restock,
-          })),
+        const { recoveredMessage } = await executeIdempotentRequest({
+          keyRef: returnKeyRef,
+          prefix: 'sret',
+          fn: (key) =>
+            createSalesReturn(
+              {
+                invoice_id: Number(selectedDocId),
+                return_date: returnDate,
+                reason: reason || null,
+                items: activeItems.map((it) => ({
+                  invoice_item_id: it.item_id,
+                  quantity: Number(it.return_qty),
+                  restock: it.restock,
+                })),
+              },
+              key
+            ),
+          alreadyCommittedMessage: 'This sales return was already recorded.',
         });
+        addToast({ title: recoveredMessage || 'Return recorded', variant: 'success' });
       } else {
-        await createPurchaseReturn({
-          purchase_id: Number(selectedDocId),
-          return_date: returnDate,
-          reason: reason || null,
-          items: activeItems.map((it) => ({
-            purchase_item_id: it.item_id,
-            quantity: Number(it.return_qty),
-          })),
+        const { recoveredMessage } = await executeIdempotentRequest({
+          keyRef: returnKeyRef,
+          prefix: 'pret',
+          fn: (key) =>
+            createPurchaseReturn(
+              {
+                purchase_id: Number(selectedDocId),
+                return_date: returnDate,
+                reason: reason || null,
+                items: activeItems.map((it) => ({
+                  purchase_item_id: it.item_id,
+                  quantity: Number(it.return_qty),
+                })),
+              },
+              key
+            ),
+          alreadyCommittedMessage: 'This purchase return was already recorded.',
         });
+        addToast({ title: recoveredMessage || 'Return recorded', variant: 'success' });
       }
-      addToast({ title: 'Return recorded', variant: 'success' });
       setModalOpen(false);
       loadData();
       window.dispatchEvent(new Event('inventory-updated'));
     } catch (err) {
       setFormError(normalizeApiError(err).message);
     } finally {
+      submitLockRef.current = false;
       setSaving(false);
     }
   };

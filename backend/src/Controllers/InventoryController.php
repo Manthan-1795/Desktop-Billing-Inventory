@@ -110,4 +110,9 @@ final class InventoryController
         $updated = $this->service->updateVariantMinStock($variantId, (int) $data['min_stock_level']);
         JsonResponse::success('Variant minimum stock threshold updated.', $updated);
     }
+
+    public function reconcile(Request $request): void
+    {
+        JsonResponse::success('Stock reconciliation completed.', $this->service->reconcileStock());
+    }
 }

@@ -157,9 +157,29 @@ class ProductionRuntimeManager {
     }
 
     const mysqlDataDir = path.join(this.userDataRoot, 'mysql-data');
+    const dbEnvPath = path.join(this.userDataRoot, 'config', 'db.env');
+    const mysqlAdminCnfPath = path.join(this.userDataRoot, 'config', 'mysql-admin.cnf');
+    this.mysqlAdminExe = mysqlAdminExe;
+    this.mysqlAdminCnfPath = mysqlAdminCnfPath;
+
     const isFirstMysqlInit = !fs.existsSync(path.join(mysqlDataDir, 'mysql'));
 
+    // Self-heal: terminate any orphaned DesktopBillingInventory mysqld holding this datadir lock
+    if (process.platform === 'win32') {
+      const escapedDir = mysqlDataDir.replace(/'/g, "''");
+      await runCommand('powershell', [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        `Get-CimInstance Win32_Process -Filter "Name='mysqld.exe'" | Where-Object { $_.CommandLine -like '*${escapedDir}*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`,
+      ]).catch(() => { });
+    }
+
     if (isFirstMysqlInit) {
+      if (fs.existsSync(mysqlDataDir)) {
+        // Clean up any partial/incomplete mysql-data directory before --initialize-insecure
+        fs.rmSync(mysqlDataDir, { recursive: true, force: true });
+      }
       this.log('Initializing MySQL data directory...');
       await runCommand(mysqldExe, [
         '--no-defaults',
@@ -173,6 +193,7 @@ class ProductionRuntimeManager {
     this.phpPort = await getFreePort();
 
     this.log(`Starting MySQL on 127.0.0.1:${this.mysqlPort}...`);
+    const mysqlStderrChunks = [];
     this.mysqlProc = spawn(
       mysqldExe,
       [
@@ -184,11 +205,20 @@ class ProductionRuntimeManager {
         '--mysqlx=OFF',
         '--console',
       ],
-      { windowsHide: true, stdio: 'ignore' }
+      { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] }
     );
+
+    this.mysqlProc.stderr?.on('data', (chunk) => {
+      mysqlStderrChunks.push(chunk.toString('utf8'));
+      if (mysqlStderrChunks.length > 20) mysqlStderrChunks.shift();
+    });
 
     this.mysqlProc.on('exit', (code) => {
       this.log(`MySQL exited with code ${code}`);
+      const errTail = mysqlStderrChunks.join('').trim();
+      if (code !== 0 && errTail) {
+        this.log(`MySQL stderr:\n${errTail}`);
+      }
       if (!this.shuttingDown) {
         onUnexpectedExit?.(`Local MySQL server stopped unexpectedly (exit code ${code}).`);
       }
@@ -198,14 +228,18 @@ class ProductionRuntimeManager {
     this.log('MySQL port is ready.');
 
     // Provision database and dedicated billing_app user if db.env is not present
-    const dbEnvPath = path.join(this.userDataRoot, 'config', 'db.env');
-    const mysqlAdminCnfPath = path.join(this.userDataRoot, 'config', 'mysql-admin.cnf');
     let dbEnv = parseEnvFile(dbEnvPath);
     if (!dbEnv.DB_PASS) {
+      let existingRootPass = '';
+      if (fs.existsSync(mysqlAdminCnfPath)) {
+        const cnf = parseEnvFile(mysqlAdminCnfPath);
+        existingRootPass = cnf.password || '';
+      }
       const appPass = crypto.randomBytes(16).toString('hex');
-      const rootPass = crypto.randomBytes(16).toString('hex');
+      const rootPass = existingRootPass || crypto.randomBytes(16).toString('hex');
+      const connectPassLiteral = JSON.stringify(existingRootPass);
       const provisionScript = `
-        $pdo = new PDO('mysql:host=127.0.0.1;port=${this.mysqlPort};charset=utf8mb4', 'root', '', [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+        $pdo = new PDO('mysql:host=127.0.0.1;port=${this.mysqlPort};charset=utf8mb4', 'root', ${connectPassLiteral}, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
         $pdo->exec("CREATE DATABASE IF NOT EXISTS inventory_billing_db CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");
         $q = $pdo->quote('${appPass}');
         $rq = $pdo->quote('${rootPass}');
@@ -221,7 +255,16 @@ class ProductionRuntimeManager {
         $pdo->exec("GRANT ALL PRIVILEGES ON *.* TO 'root'@'127.0.0.1' WITH GRANT OPTION");
         $pdo->exec("FLUSH PRIVILEGES");
       `;
-      await runCommand(phpExe, ['-c', phpIni, '-r', provisionScript]);
+      try {
+        await runCommand(phpExe, ['-c', phpIni, '-r', provisionScript]);
+      } catch (err) {
+        if (!isFirstMysqlInit && !existingRootPass && String(err.message).includes('1045')) {
+          throw new Error(
+            'Existing mysql-data was found without config/db.env or mysql-admin.cnf. Close the app, delete the entire DesktopBillingInventory folder in %APPDATA%, and relaunch for a clean setup.'
+          );
+        }
+        throw err;
+      }
       dbEnv = {
         DB_HOST: '127.0.0.1',
         DB_PORT: String(this.mysqlPort),
@@ -298,8 +341,6 @@ class ProductionRuntimeManager {
     await waitForHttp(`http://127.0.0.1:${this.phpPort}/api/health/database`, 20000);
     this.log('Production runtime ready.');
 
-    this.mysqlAdminExe = mysqlAdminExe;
-    this.mysqlAdminCnfPath = mysqlAdminCnfPath;
     return {
       apiOrigin: `http://127.0.0.1:${this.phpPort}`,
       apiBaseUrl: `http://127.0.0.1:${this.phpPort}/api`,
@@ -349,6 +390,9 @@ class ProductionRuntimeManager {
         }
         if (this.mysqlProc.exitCode === null && !this.mysqlProc.killed) {
           this.mysqlProc.kill('SIGTERM');
+          if (process.platform === 'win32' && this.mysqlProc.pid) {
+            await runCommand('taskkill', ['/PID', String(this.mysqlProc.pid), '/T', '/F']).catch(() => { });
+          }
         }
       } catch {
         // Ignore

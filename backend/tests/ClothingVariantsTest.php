@@ -53,8 +53,8 @@ $createdPurchaseReturnIds = [];
 $createdAdjustmentIds = [];
 
 try {
-    $catId = (int) $pdo->query('SELECT id FROM categories LIMIT 1')->fetchColumn();
-    $unitId = (int) $pdo->query('SELECT id FROM units LIMIT 1')->fetchColumn();
+    $catId = (int) $pdo->query('SELECT id FROM categories WHERE is_active = 1 LIMIT 1')->fetchColumn();
+    $unitId = (int) $pdo->query("SELECT id FROM units WHERE LOWER(short_name) = 'pcs' AND is_active = 1 LIMIT 1")->fetchColumn();
     $suffix = bin2hex(random_bytes(3));
 
     $pdo->prepare('INSERT INTO customers (name, phone, state_code, is_active) VALUES (?, ?, ?, 1)')
