@@ -11,9 +11,14 @@ function getFreePort() {
     srv.unref();
     srv.on('error', reject);
     srv.listen(0, '127.0.0.1', () => {
-      const addr = srv.address
-      const port = typeof addr === 'object' && addr ? addr.port : 0;
-      srv.close((err) => (err ? reject(err) : resolve(port)));
+      const addr = srv.address();
+      srv.close((err) => {
+        if (err) return reject(err);
+        if (!addr || typeof addr === 'string' || !addr.port) {
+          return reject(new Error('Could not allocate a local service port.'));
+        }
+        resolve(addr.port);
+      });
     });
   });
 }
@@ -157,6 +162,7 @@ class ProductionRuntimeManager {
     if (isFirstMysqlInit) {
       this.log('Initializing MySQL data directory...');
       await runCommand(mysqldExe, [
+        '--no-defaults',
         '--initialize-insecure',
         `--basedir=${mysqlDir}`,
         `--datadir=${mysqlDataDir}`,
@@ -170,10 +176,12 @@ class ProductionRuntimeManager {
     this.mysqlProc = spawn(
       mysqldExe,
       [
+        '--no-defaults',
         `--basedir=${mysqlDir}`,
         `--datadir=${mysqlDataDir}`,
         `--port=${this.mysqlPort}`,
         '--bind-address=127.0.0.1',
+        '--mysqlx=OFF',
         '--console',
       ],
       { windowsHide: true, stdio: 'ignore' }

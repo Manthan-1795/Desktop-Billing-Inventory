@@ -76,8 +76,14 @@ try {
         $prodStmt = $pdo->prepare(
             'INSERT INTO products (category_id, unit_id, sku, name, cost_price, selling_price, min_stock_level, current_stock, is_active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)'
         );
+        // Alerts are computed from active size/colour variants.
+        $variantStmt = $pdo->prepare(
+            'INSERT INTO product_variants (product_id, size, colour, min_stock_level, current_stock) VALUES (?, ?, ?, ?, ?)'
+        );
         $prodStmt->execute([$catId, $unitId, 'FIX-LOW-01', 'Fixture Low Item', 50.00, 80.00, 10.000, 4.000]);
+        $variantStmt->execute([$pdo->lastInsertId(), '36', 'Blue', 10, 4]);
         $prodStmt->execute([$catId, $unitId, 'FIX-OUT-01', 'Fixture Out Item', 20.00, 35.00, 5.000, 0.000]);
+        $variantStmt->execute([$pdo->lastInsertId(), '38', 'Black', 5, 0]);
 
         // Finalized invoice today: 1000.00, paid 300.00 => 700.00 receivable
         $invStmt = $pdo->prepare(

@@ -138,7 +138,11 @@ if (gotInstanceLock) {
     createMainWindow();
   } else {
     createSplashWindow();
-    runtimeManager = new ProductionRuntimeManager(app.getPath('appData'), process.resourcesPath);
+    // An explicitly isolated Electron profile must not migrate the normal user's database.
+    const dataRoot = process.argv.some((arg) => arg.startsWith('--user-data-dir='))
+      ? app.getPath('userData')
+      : app.getPath('appData');
+    runtimeManager = new ProductionRuntimeManager(dataRoot, process.resourcesPath);
     runtimeManager
       .start((errMsg) => {
         dialog.showErrorBox('Service Error', errMsg);
