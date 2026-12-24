@@ -6,7 +6,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const targets = [
   path.join(root, 'frontend', 'dist'),
   path.join(root, 'dist'),
-  path.join(root, 'build-resources'),
+  path.join(root, 'build-resources', 'backend'),
 ];
 
 for (const dir of targets) {

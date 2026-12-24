@@ -245,6 +245,10 @@ final class SettingsRepository extends BaseRepository
             'date_format' => 'DD MMM YYYY',
             'default_page_size' => 15,
             'low_stock_alert_enabled' => true,
+            'whatsapp_enabled' => true,
+            'whatsapp_auto_popup' => false,
+            'whatsapp_country_code' => '91',
+            'whatsapp_template' => "Hello {customer},\n\nThank you for shopping at {business}.\nInvoice {invoice} · {date}\nTotal {total}\nPaid {paid}\nBalance due {balance}\n\nPlease find your invoice attached.",
         ];
 
         $file = self::getConfigDirectory() . DIRECTORY_SEPARATOR . 'app_preferences.json';

@@ -116,7 +116,7 @@ try {
             'items' => [['product_id' => $prodId, 'quantity' => 9, 'unit_cost' => '100.00']],
         ]);
 
-        // Invoice 4 @ 200 + 18% GST = 944.00 (draft ignored)
+        // Invoice 4 @ 200 = 800.00 (draft ignored)
         $inv = $invService->create([
             'customer_id' => $custId,
             'invoice_date' => $today,
@@ -135,7 +135,7 @@ try {
         $revPay = $payService->recordCustomerPayment(['invoice_id' => (int) $inv['id'], 'payment_date' => $today, 'amount' => '100.00', 'payment_method' => 'upi']);
         $payService->reverseCustomerPayment((int) $revPay['id']);
 
-        // Sales return 1 unit (236.00) + Purchase return 1 unit (118.00)
+        // Sales return 1 unit (200.00) + Purchase return 1 unit (118.00)
         $retService->createSalesReturn([
             'invoice_id' => (int) $inv['id'],
             'return_date' => $today,
@@ -164,7 +164,7 @@ try {
 
         // Verify Sales Report (day, week, month)
         $srDay = $reportService->salesReport(['date_from' => $today, 'date_to' => $today, 'group_by' => 'day', 'search' => 'Report']);
-        assertRep($srDay['summary']['gross_sales'] === '944.00' && $srDay['summary']['sales_returns'] === '236.00' && $srDay['summary']['net_sales'] === '708.00', 'Sales report deducts returns and excludes drafts');
+        assertRep($srDay['summary']['gross_sales'] === '800.00' && $srDay['summary']['sales_returns'] === '200.00' && $srDay['summary']['net_sales'] === '600.00', 'Sales report deducts returns and excludes drafts');
         assertRep(count($reportService->salesReport(['date_from' => $today, 'date_to' => $today, 'group_by' => 'week'])['trend']) === 1, 'Sales report supports week grouping');
         assertRep(count($reportService->salesReport(['date_from' => $today, 'date_to' => $today, 'group_by' => 'month'])['trend']) === 1, 'Sales report supports month grouping');
 
@@ -186,14 +186,21 @@ try {
             'Profit & Loss separates actual revenue/expenses from estimated COGS/profit'
         );
 
-        // Verify GST Report: Out = 144 - 36 = 108, In = 90 - 18 = 72, Net = 36.00
+        // Sales carry no GST. Purchase GST net of returns remains 90 - 18 = 72.
         $gst = $reportService->gstReport(['date_from' => $today, 'date_to' => $today]);
-        assertRep($gst['output_gst']['net_total_gst'] === '108.00' && $gst['input_gst']['net_total_gst'] === '72.00' && $gst['net_gst_payable_estimate'] === '36.00', 'GST report reconciles output, input, and returns');
+        assertRep($gst['output_gst']['net_total_gst'] === '0.00' && $gst['input_gst']['net_total_gst'] === '72.00' && $gst['net_gst_payable_estimate'] === '-72.00', 'GST report reconciles output, input, and returns');
+        assertRep(
+            $gst['output_gst']['gross_sales']['taxable_amount'] === '0.00'
+            && $gst['output_gst']['sales_returns']['taxable_amount'] === '0.00'
+            && $gst['sales_by_tax_type'][0]['tax_type'] === 'non_gst'
+            && $gst['sales_by_tax_type'][0]['taxable_amount'] === '0.00',
+            'Untaxed sales and refunds do not increase reported taxable turnover'
+        );
 
-        // Verify Outstanding Reports (Cust = 944 - 300 - 236 = 408.00; Supp = 590 - 118 = 472.00)
+        // Verify Outstanding Reports (Cust = 800 - 300 - 200 = 300.00; Supp = 590 - 118 = 472.00)
         $co = $reportService->customerOutstandingReport(['search' => 'Report Buyer']);
         $so = $reportService->supplierOutstandingReport(['search' => 'Report Vendor']);
-        assertRep($co['summary']['total_receivables'] === '408.00' && $so['summary']['total_payables'] === '472.00', 'Outstanding reports exclude reversed payments and deduct returns');
+        assertRep($co['summary']['total_receivables'] === '300.00' && $so['summary']['total_payables'] === '472.00', 'Outstanding reports exclude reversed payments and deduct returns');
 
         // Verify Expense Report
         $er = $reportService->expensesReport(['date_from' => $today, 'date_to' => $today, 'group_by' => 'month']);

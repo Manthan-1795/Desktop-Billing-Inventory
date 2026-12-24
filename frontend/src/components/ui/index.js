@@ -24,6 +24,6 @@ export { Tooltip } from './Tooltip';
 export { LoadingSpinner, PageLoader, EmptyState, ErrorState } from './Feedback';
 export { ToastContainer } from './ToastContainer';
 export { PageHeader } from './PageHeader';
-export { ProductThumbnail, invalidateProductImageCache } from './ProductThumbnail';
+export { ProductThumbnail, invalidateProductImageCache, clearProductImageCache } from './ProductThumbnail';
 export { ProductSearchSelect } from './ProductSearchSelect';
 export { VariantSearchSelect } from './VariantSearchSelect';

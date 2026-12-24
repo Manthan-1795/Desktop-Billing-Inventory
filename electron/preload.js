@@ -10,5 +10,7 @@ contextBridge.exposeInMainWorld('desktopApp', {
     chrome: process.versions.chrome,
   },
   printInvoice: (invoiceId, token) => ipcRenderer.invoke('invoice:print', { invoiceId, token }),
+  showInvoicePdf: (filename) => ipcRenderer.invoke('invoice:show-pdf', filename),
+  openWhatsApp: (phone, message) => ipcRenderer.invoke('invoice:whatsapp', phone, message),
   printHtml: (html, options) => ipcRenderer.invoke('html:print', { html, options }),
 });

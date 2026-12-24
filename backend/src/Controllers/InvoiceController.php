@@ -7,6 +7,7 @@ namespace App\Controllers;
 use App\Http\Request;
 use App\Services\InvoicePdfService;
 use App\Services\InvoiceService;
+use App\Services\InvoiceShareService;
 use App\Services\JsonResponse;
 use App\Validators\Validator;
 
@@ -73,8 +74,6 @@ final class InvoiceController
             'customer_id' => 'nullable|integer|min_value:1',
             'invoice_date' => 'required|date|not_future',
             'due_date' => 'nullable|date',
-            'supply_type' => 'nullable|in:intra_state,inter_state',
-            'is_tax_inclusive' => 'nullable|boolean',
             'auto_round_off' => 'nullable|boolean',
             'discount_type' => 'nullable|in:none,flat,percent',
             'discount_value' => 'nullable|decimal:2|min_value:0',
@@ -84,6 +83,7 @@ final class InvoiceController
         ]);
 
         $created = $this->service->create($data);
+        $this->saveFinalPdf($created);
         JsonResponse::success('Invoice created successfully.', $created, 201);
     }
 
@@ -94,8 +94,6 @@ final class InvoiceController
             'customer_id' => 'nullable|integer|min_value:1',
             'invoice_date' => 'required|date|not_future',
             'due_date' => 'nullable|date',
-            'supply_type' => 'nullable|in:intra_state,inter_state',
-            'is_tax_inclusive' => 'nullable|boolean',
             'auto_round_off' => 'nullable|boolean',
             'discount_type' => 'nullable|in:none,flat,percent',
             'discount_value' => 'nullable|decimal:2|min_value:0',
@@ -111,7 +109,44 @@ final class InvoiceController
     {
         $id = (int) $request->param('id');
         $finalized = $this->service->finalizeDraft($id);
+        $this->saveFinalPdf($finalized);
         JsonResponse::success('Invoice finalized and inventory deducted.', $finalized);
+    }
+
+    private function saveFinalPdf(array &$invoice): void
+    {
+        if ($invoice['status'] !== 'finalized') {
+            return;
+        }
+        // The sale has already committed. A PDF error must never trigger a sale retry.
+        try {
+            $this->pdfService->generateAndStore((int) $invoice['id']);
+            $invoice['pdf_saved'] = true;
+        } catch (\Throwable) {
+            $invoice['pdf_saved'] = false;
+        }
+    }
+
+    public function refreshPdf(Request $request): void
+    {
+        $pdf = $this->pdfService->generateAndStore((int) $request->param('id'));
+        JsonResponse::success('Invoice PDF saved.', ['filename' => $pdf['filename']]);
+    }
+
+    public function shareOptions(Request $request): void
+    {
+        JsonResponse::success('Sharing preferences retrieved.', (new InvoiceShareService())->options());
+    }
+
+    public function prepareShare(Request $request): void
+    {
+        JsonResponse::success('Invoice ready for sharing.', (new InvoiceShareService())->prepare((int) $request->param('id')));
+    }
+
+    public function copySharePdf(Request $request): void
+    {
+        $copied = (new InvoiceShareService())->copyPdf((int) $request->param('id'));
+        JsonResponse::success($copied ? 'PDF copied.' : 'Clipboard unavailable.', ['copied' => $copied]);
     }
 
     public function cancel(Request $request): void

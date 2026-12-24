@@ -167,6 +167,10 @@ return static function (Router $router): void {
         $v1->patch('/purchases/{id:\d+}/cancel', $idempotent([$purchaseController, 'cancel']));
 
         // Invoices & Billing
+        $v1->get('/whatsapp/settings', $auth([$invoiceController, 'shareOptions']));
+        $v1->post('/invoices/{id:\d+}/save-pdf', $auth([$invoiceController, 'refreshPdf']));
+        $v1->post('/invoices/{id:\d+}/whatsapp/prepare', $auth([$invoiceController, 'prepareShare']));
+        $v1->post('/invoices/{id:\d+}/whatsapp/copy-pdf', $auth([$invoiceController, 'copySharePdf']));
         $v1->get('/invoices', $auth([$invoiceController, 'index']));
         $v1->post('/invoices', $idempotent([$invoiceController, 'store']));
         $v1->get('/invoices/{id:\d+}', $auth([$invoiceController, 'show']));

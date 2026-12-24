@@ -300,12 +300,6 @@ export default function InvoicesPage() {
                 render: (row) => formatDate(row.invoice_date),
               },
               {
-                key: 'gst_amount',
-                header: 'GST',
-                align: 'right',
-                render: (row) => formatCurrency(row.gst_amount),
-              },
-              {
                 key: 'total_amount',
                 header: 'Grand Total',
                 align: 'right',
@@ -441,9 +435,6 @@ export default function InvoicesPage() {
                 <p className="mt-0.5 font-semibold text-[var(--text-primary)]">
                   {detail.customer_name_snapshot}
                 </p>
-                <p className="text-[var(--text-muted)]">
-                  {detail.customer_gstin_snapshot || 'Unregistered'}
-                </p>
               </div>
               <div>
                 <span className="text-[var(--text-muted)]">Invoice Date</span>
@@ -478,12 +469,10 @@ export default function InvoicesPage() {
                   header: 'Size / Colour',
                   render: (r) => formatVariantLabel(r.size_snapshot, r.colour_snapshot) || 'Default',
                 },
-                { key: 'hsn_code', header: 'HSN', render: (r) => r.hsn_code || '—' },
                 { key: 'quantity', header: 'Qty', align: 'right', render: (r) => `${formatQuantity(r.quantity)} ${r.unit_short_name}` },
                 { key: 'returned_quantity', header: 'Returned', align: 'right', render: (r) => `${formatQuantity(r.returned_quantity || 0)} ${r.unit_short_name}` },
                 { key: 'unit_price', header: 'Rate', align: 'right', render: (r) => formatCurrency(r.unit_price) },
-                { key: 'taxable_amount', header: 'Taxable', align: 'right', render: (r) => formatCurrency(r.taxable_amount) },
-                { key: 'gst_rate', header: 'GST%', align: 'right', render: (r) => `${Number(r.gst_rate)}%` },
+                { key: 'discount_amount', header: 'Discount', align: 'right', render: (r) => formatCurrency(r.discount_amount) },
                 { key: 'line_total', header: 'Total', align: 'right', render: (r) => formatCurrency(r.line_total) },
               ]}
               data={detail.items || []}
@@ -499,14 +488,12 @@ export default function InvoicesPage() {
                   <span className="text-[var(--text-muted)]">Discount: </span>
                   <strong>-{formatCurrency(detail.discount_amount)}</strong>
                 </div>
-                <div>
-                  <span className="text-[var(--text-muted)]">GST: </span>
-                  <strong>
-                    {formatCurrency(
-                      Number(detail.cgst_amount) + Number(detail.sgst_amount) + Number(detail.igst_amount)
-                    )}
-                  </strong>
-                </div>
+                {Number(detail.cgst_amount) + Number(detail.sgst_amount) + Number(detail.igst_amount) > 0 && (
+                  <div>
+                    <span className="text-[var(--text-muted)]">Tax on original sale </span>
+                    <strong>{formatCurrency(Number(detail.cgst_amount) + Number(detail.sgst_amount) + Number(detail.igst_amount))}</strong>
+                  </div>
+                )}
                 <div>
                   <span className="text-[var(--text-muted)]">Round Off: </span>
                   <strong>{formatCurrency(detail.round_off)}</strong>

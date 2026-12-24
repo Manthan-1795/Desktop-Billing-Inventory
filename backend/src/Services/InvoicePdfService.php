@@ -77,7 +77,9 @@ final class InvoicePdfService
             throw new BadRequestException('Invalid PDF target path.');
         }
 
-        file_put_contents($targetPath, $pdfBytes, LOCK_EX);
+        if ($pdfBytes === '' || is_link($targetPath) || @file_put_contents($targetPath, $pdfBytes, LOCK_EX) !== strlen($pdfBytes)) {
+            throw new BadRequestException('Cannot save the PDF. Check the invoice folder and available disk space.');
+        }
 
         return [
             'path' => $targetPath,
@@ -95,12 +97,12 @@ final class InvoicePdfService
 
     public function renderHtml(int $invoiceId): string
     {
-        $invoice = $this->invoices->findById($invoiceId);
+        $invoice = $this->invoices->findWithItems($invoiceId);
         if ($invoice === null) {
             throw new NotFoundException('Invoice not found.');
         }
 
-        $items = $this->invoices->getItems($invoiceId);
+        $items = $invoice['items'];
         $payments = array_values(array_filter(
             $this->invoices->getPayments($invoiceId),
             static fn (array $p): bool => ($p['status'] ?? '') === 'completed'
@@ -126,7 +128,6 @@ final class InvoicePdfService
         $showLogo = array_key_exists('show_invoice_logo', $company) ? (bool) (int) $company['show_invoice_logo'] : true;
         $showTagline = array_key_exists('show_tagline', $company) ? (bool) (int) $company['show_tagline'] : true;
         $showAddress = array_key_exists('show_business_address', $company) ? (bool) (int) $company['show_business_address'] : true;
-        $showGstin = array_key_exists('show_gstin', $company) ? (bool) (int) $company['show_gstin'] : true;
         $showContact = array_key_exists('show_contact_details', $company) ? (bool) (int) $company['show_contact_details'] : true;
 
         $logoDataUri = $showLogo ? $this->resolveLogoDataUri($company['logo_path'] ?? null) : '';
@@ -154,15 +155,6 @@ final class InvoicePdfService
         if ($showAddress && $companyAddress !== '') {
             $companyMetaLines[] = '<div class="muted">' . $esc($companyAddress) . '</div>';
         }
-        if ($showGstin) {
-            $gstStateParts = array_filter([
-                !empty($company['gstin']) ? 'GSTIN: ' . $esc($company['gstin']) : '',
-                !empty($company['state_code']) ? 'State Code: ' . $esc($company['state_code']) : '',
-            ]);
-            if ($gstStateParts !== []) {
-                $companyMetaLines[] = '<div class="muted">' . implode(' | ', $gstStateParts) . '</div>';
-            }
-        }
         if ($showContact) {
             $contactParts = array_filter([
                 !empty($company['phone']) ? 'Phone: ' . $esc($company['phone']) : '',
@@ -177,8 +169,6 @@ final class InvoicePdfService
 
         $rowsHtml = '';
         foreach ($items as $idx => $item) {
-            $gstLabel = $item['tax_type'] === 'taxable' ? number_format((float) $item['gst_rate'], 2) . '%' : strtoupper((string) $item['tax_type']);
-            $taxAmt = (float) $item['cgst_amount'] + (float) $item['sgst_amount'] + (float) $item['igst_amount'];
             $variantParts = [];
             if (!empty($item['size_snapshot']) && $item['size_snapshot'] !== 'Default') {
                 $variantParts[] = 'Size: ' . $esc($item['size_snapshot']);
@@ -190,20 +180,23 @@ final class InvoicePdfService
             $rowsHtml .= '<tr>'
                 . '<td class="c">' . ($idx + 1) . '</td>'
                 . '<td class="item-col"><strong>' . $esc($item['product_name']) . '</strong><br><span class="muted">SKU: ' . $esc($item['sku']) . $variantLine . '</span></td>'
-                . '<td class="c">' . $esc($item['hsn_code'] ?: '—') . '</td>'
                 . '<td class="r">' . (int) round((float) $item['quantity']) . ' ' . $esc($item['unit_short_name']) . '</td>'
                 . '<td class="r">' . $fmt($item['unit_price']) . '</td>'
                 . '<td class="r">' . $fmt($item['discount_amount']) . '</td>'
-                . '<td class="r">' . $fmt($item['taxable_amount']) . '</td>'
-                . '<td class="r">' . $esc($gstLabel) . '<br><span class="muted">' . $fmt($taxAmt) . '</span></td>'
                 . '<td class="r"><strong>' . $fmt($item['line_total']) . '</strong></td>'
                 . '</tr>';
         }
 
-        $taxRows = $invoice['supply_type'] === 'inter_state'
-            ? '<tr><td>IGST</td><td class="r">' . $fmt($invoice['igst_amount']) . '</td></tr>'
-            : '<tr><td>CGST</td><td class="r">' . $fmt($invoice['cgst_amount']) . '</td></tr>'
-              . '<tr><td>SGST</td><td class="r">' . $fmt($invoice['sgst_amount']) . '</td></tr>';
+        // Keep an issued bill's original total reconcilable, including mixed inclusive/exclusive prices.
+        $originalTax = (float) $invoice['cgst_amount'] + (float) $invoice['sgst_amount'] + (float) $invoice['igst_amount'];
+        $addedTax = round((float) $invoice['total_amount'] - (float) $invoice['round_off']
+            - (float) $invoice['subtotal'] + (float) $invoice['discount_amount'], 2);
+        $originalTaxRow = '';
+        if ($originalTax > 0) {
+            $label = $addedTax > 0 ? 'Tax on original sale' : 'Tax included in original prices';
+            $originalTaxRow = '<tr><td>' . $label . '</td><td class="r">'
+                . $fmt($addedTax > 0 ? $addedTax : $originalTax) . '</td></tr>';
+        }
 
         $bankHtml = '';
         if (!empty($invSettings['bank_name']) || !empty($invSettings['upi_id'])) {
@@ -315,12 +308,11 @@ final class InvoicePdfService
         </div>
       </td>
       <td style="width: 44%;">
-        <div class="title">TAX INVOICE</div>
+        <div class="title">INVOICE</div>
         <div class="r" style="margin-top: 3px; font-size: 8px; line-height: 1.35;">
           <strong>Invoice #:</strong> {$esc($invoice['invoice_number'])}<br>
           <strong>Status:</strong> {$esc(strtoupper((string) $invoice['status']))} ({$esc(strtoupper((string) ($invoice['payment_status'] ?? 'unpaid')))})<br>
-          <strong>Payment Mode:</strong> {$esc($paymentMethodSummary)}<br>
-          <strong>Supply:</strong> {$esc($invoice['supply_type'] === 'inter_state' ? 'Inter-State (IGST)' : 'Intra-State (CGST+SGST)')}
+          <strong>Payment Mode:</strong> {$esc($paymentMethodSummary)}
         </div>
       </td>
     </tr>
@@ -331,7 +323,6 @@ final class InvoicePdfService
       <td>
         <strong>Billed To:</strong><br>
         <strong>{$esc($invoice['customer_name_snapshot'])}</strong><br>
-        <span class="muted">GSTIN: {$esc($invoice['customer_gstin_snapshot'] ?: 'Unregistered')} | State Code: {$esc($invoice['customer_state_code_snapshot'] ?: 'N/A')}</span><br>
         <span class="muted">{$esc($invoice['customer_billing_address'] ?? '')}</span>
       </td>
       <td>
@@ -345,15 +336,12 @@ final class InvoicePdfService
   <table class="items">
     <thead>
       <tr>
-        <th class="c" style="width: 4%;">#</th>
-        <th style="width: 34%;">Item</th>
-        <th class="c" style="width: 6%;">HSN</th>
-        <th class="r" style="width: 10%;">Qty</th>
-        <th class="r" style="width: 10%;">Rate</th>
-        <th class="r" style="width: 9%;">Disc.</th>
-        <th class="r" style="width: 9%;">Taxable</th>
-        <th class="r" style="width: 8%;">GST</th>
-        <th class="r" style="width: 10%;">Total</th>
+        <th class="c" style="width: 5%;">#</th>
+        <th style="width: 38%;">Item</th>
+        <th class="r" style="width: 12%;">Qty</th>
+        <th class="r" style="width: 15%;">Rate</th>
+        <th class="r" style="width: 13%;">Disc.</th>
+        <th class="r" style="width: 17%;">Total</th>
       </tr>
     </thead>
     <tbody>
@@ -376,8 +364,7 @@ final class InvoicePdfService
         <table class="totals">
           <tr><td>Subtotal</td><td class="r">{$fmt($invoice['subtotal'])}</td></tr>
           <tr><td>Discount</td><td class="r">-{$fmt($invoice['discount_amount'])}</td></tr>
-          <tr><td>Taxable Value</td><td class="r">{$fmt($invoice['taxable_amount'])}</td></tr>
-          {$taxRows}
+          {$originalTaxRow}
           <tr><td>Round Off</td><td class="r">{$fmt($invoice['round_off'])}</td></tr>
           <tr class="grand"><td>Grand Total</td><td class="r">{$fmt($invoice['total_amount'])}</td></tr>
           <tr><td>Paid ({$esc($paymentMethodSummary)})</td><td class="r">{$fmt($invoice['paid_amount'])}</td></tr>

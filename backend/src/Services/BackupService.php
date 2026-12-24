@@ -36,7 +36,7 @@ final class BackupService
     }
 
     /**
-     * @return list<array{id: string, filename: string, size_bytes: int, created_at: string, kind: string, status: string}>
+     * @return list<array{id: string, filename: string, size_bytes: int, created_at: string, kind: string, status: string, image_report: ?array}>
      */
     public function listBackups(): array
     {
@@ -50,13 +50,23 @@ final class BackupService
         foreach ($files as $file) {
             $name = basename($file);
             $mtime = filemtime($file) ?: time();
+            $report = null;
+            try {
+                $archive = $this->localArchive($file, false);
+                $report = BackupImages::report(BackupImages::references(
+                    $this->validateAndParseBackup($archive['sql'])
+                ), $archive['images']);
+            } catch (Throwable) {
+                // Keep a damaged backup visible so the administrator can inspect or remove it.
+            }
             $items[] = [
                 'id' => $name,
                 'filename' => $name,
                 'size_bytes' => filesize($file) ?: 0,
                 'created_at' => gmdate('c', $mtime),
                 'kind' => str_starts_with($name, 'pre_restore_') ? 'pre_restore' : 'manual',
-                'status' => $this->isHeaderValid($file) ? 'valid' : 'unverified',
+                'status' => $report === null ? 'unverified' : 'valid',
+                'image_report' => $report,
             ];
         }
 
@@ -65,14 +75,16 @@ final class BackupService
     }
 
     /**
-     * @return array{id: string, filename: string, size_bytes: int, created_at: string, kind: string, status: string}
+     * @return array{id: string, filename: string, size_bytes: int, created_at: string, kind: string, status: string, image_report: array}
      */
     public function createBackup(string $prefix = 'backup'): array
     {
         $dir = $this->ensureDir();
         $safePrefix = preg_replace('/[^A-Za-z0-9_]/', '_', $prefix) ?: 'backup';
-        $filename = sprintf('%s_%s_%s.sql', $safePrefix, gmdate('Ymd_His'), bin2hex(random_bytes(2)));
-        $target = $dir . DIRECTORY_SEPARATOR . $filename;
+        do {
+            $filename = sprintf('%s_%s_%s.sql', $safePrefix, gmdate('Ymd_His'), bin2hex(random_bytes(4)));
+            $target = $dir . DIRECTORY_SEPARATOR . $filename;
+        } while (file_exists($target) || file_exists($target . '.assets.zip'));
 
         $sqlBody = $this->dumpDatabaseBody(Database::connect());
         $checksum = hash('sha256', $sqlBody);
@@ -88,8 +100,20 @@ final class BackupService
             '-- HMAC: ' . $hmac,
         ]) . "\n" . self::BODY_MARKER;
 
-        file_put_contents($target, $header . $sqlBody, LOCK_EX);
-        $this->backupProductImages($target);
+        $raw = $header . $sqlBody;
+        $refs = BackupImages::references($this->validateAndParseBackup($raw));
+        try {
+            $images = $this->backupProductImages($target, $raw);
+            $report = BackupImages::report($refs, $images);
+            // Publish the SQL last so an incomplete ZIP never appears as a finished backup.
+            if (file_put_contents($target, $raw, LOCK_EX) !== strlen($raw)) {
+                throw new BadRequestException('Could not write the complete SQL backup.');
+            }
+        } catch (Throwable $e) {
+            @unlink($target . '.assets.zip');
+            @unlink($target);
+            throw $e;
+        }
         Logger::info('backup.created', ['filename' => $filename]);
 
         return [
@@ -99,6 +123,7 @@ final class BackupService
             'created_at' => gmdate('c'),
             'kind' => str_starts_with($filename, 'pre_restore_') ? 'pre_restore' : 'manual',
             'status' => 'valid',
+            'image_report' => $report,
         ];
     }
 
@@ -125,68 +150,53 @@ final class BackupService
         Logger::info('backup.deleted', ['filename' => basename($path)]);
     }
 
-    /**
-     * @return array{restored_from: string, pre_restore_backup: string, verified_tables: int}
-     */
-    public function restoreBackup(string $id): array
+    private function localArchive(string $path, bool $verifyBytes = true): array
     {
-        $path = $this->resolveBackupPath($id);
+        $zip = $path . '.assets.zip';
+        return BackupArchive::read(is_file($zip) ? $zip : null, $this->readSql($path), $verifyBytes);
+    }
+
+    private function readSql(string $path): string
+    {
         $raw = file_get_contents($path);
         if ($raw === false) {
             throw new BadRequestException('Unable to read backup file.');
         }
-
-        $statements = $this->validateAndParseBackup($raw);
-
-        return $this->executeRestoreWithSafety($statements, basename($path), function () use ($path): void {
-            $this->restoreProductImages($path);
-        });
+        return $raw;
     }
 
-    /**
-     * Inspect an uploaded backup (.zip portable bundle or .sql + optional .assets.zip) without modifying DB.
-     *
-     * @return array<string, mixed>
-     */
+    private function uploadedArchive(string $path, string $name, ?string $assets): array
+    {
+        return match (strtolower(pathinfo($name, PATHINFO_EXTENSION))) {
+            'zip' => BackupArchive::read($path, null),
+            'sql' => BackupArchive::read($assets, $this->readSql($path)),
+            default => throw new BadRequestException('Select a portable ZIP or an SQL backup.'),
+        };
+    }
+
+    public function restoreBackup(string $id): array
+    {
+        $path = $this->resolveBackupPath($id);
+        return $this->executeRestoreWithSafety($this->localArchive($path), basename($path), false);
+    }
+
     public function inspectUploadedBackup(string $backupFilePath, string $originalName, ?string $assetsFilePath = null): array
     {
-        $extracted = $this->extractUploadedBackupPayload($backupFilePath, $originalName, $assetsFilePath);
-        try {
-            $meta = $this->validateAndInspectBackupRaw($extracted['sql'], true);
-            $meta['filename'] = $originalName;
-            $meta['format'] = $extracted['format'];
-            $meta['assets'] = $extracted['asset_counts'];
-            return $meta;
-        } finally {
-            $this->cleanupTempDir($extracted['temp_dir']);
-        }
+        $archive = $this->uploadedArchive($backupFilePath, $originalName, $assetsFilePath);
+        $meta = $this->validateAndInspectBackupRaw($archive['sql'], true);
+        $refs = BackupImages::references($meta['statements']);
+        unset($meta['statements']);
+        $meta['filename'] = $originalName;
+        $meta['format'] = strtolower(pathinfo($originalName, PATHINFO_EXTENSION)) === 'zip' ? 'portable_zip' : 'sql';
+        $meta['assets'] = $archive['counts'];
+        $meta['image_report'] = BackupImages::report($refs, $archive['images']);
+        return $meta;
     }
 
-    /**
-     * Restore from an uploaded backup (.zip portable bundle or .sql + optional .assets.zip).
-     *
-     * @return array{restored_from: string, pre_restore_backup: string, verified_tables: int, restored_assets: int}
-     */
     public function restoreUploadedBackup(string $backupFilePath, string $originalName, ?string $assetsFilePath = null): array
     {
-        $extracted = $this->extractUploadedBackupPayload($backupFilePath, $originalName, $assetsFilePath);
-        try {
-            $statements = $this->validateAndParseBackup($extracted['sql'], true);
-            $restoredAssetsCount = 0;
-
-            $result = $this->executeRestoreWithSafety($statements, $originalName, function () use ($extracted, &$restoredAssetsCount): void {
-                if ($extracted['assets_zip_path'] !== null && is_file($extracted['assets_zip_path'])) {
-                    $restoredAssetsCount = $this->restoreAssetsFromZip($extracted['assets_zip_path']);
-                } elseif ($extracted['assets_dir'] !== null && is_dir($extracted['assets_dir'])) {
-                    $restoredAssetsCount = $this->restoreAssetsFromDirectory($extracted['assets_dir']);
-                }
-            });
-
-            $result['restored_assets'] = $restoredAssetsCount;
-            return $result;
-        } finally {
-            $this->cleanupTempDir($extracted['temp_dir']);
-        }
+        $archive = $this->uploadedArchive($backupFilePath, $originalName, $assetsFilePath);
+        return $this->executeRestoreWithSafety($archive, $originalName, true);
     }
 
     /**
@@ -200,10 +210,8 @@ final class BackupService
             throw new BadRequestException('ZIP extension is required to create portable backup bundles.');
         }
         $path = $this->resolveBackupPath($id);
-        $raw = file_get_contents($path);
-        if ($raw === false) {
-            throw new BadRequestException('Unable to read backup file.');
-        }
+        $archive = $this->localArchive($path);
+        $raw = $archive['sql'];
         $meta = $this->validateAndInspectBackupRaw($raw, true);
 
         $tmpZip = tempnam(sys_get_temp_dir(), 'dbi_bundle_');
@@ -217,57 +225,55 @@ final class BackupService
             throw new BadRequestException('Unable to create portable backup archive.');
         }
 
-        $zip->addFromString('backup.sql', $raw);
-        $assetCount = 0;
-        $assetsZipPath = $path . '.assets.zip';
-        if (is_file($assetsZipPath)) {
-            $aZip = new ZipArchive();
-            if ($aZip->open($assetsZipPath) === true) {
-                for ($i = 0; $i < $aZip->numFiles; $i++) {
-                    $entryName = $aZip->getNameIndex($i);
-                    if (!is_string($entryName) || str_contains($entryName, '..')) {
-                        continue;
-                    }
-                    $stream = $aZip->getStream($entryName);
-                    if ($stream !== false) {
-                        $content = stream_get_contents($stream);
-                        fclose($stream);
-                        if ($content !== false) {
-                            $zip->addFromString('assets/' . ltrim($entryName, '/'), $content);
-                            $assetCount++;
+        try {
+            if (!$zip->addFromString('backup.sql', $raw)) {
+                throw new BadRequestException('Unable to add SQL to the portable backup.');
+            }
+            $assets = $archive['path'];
+            if ($assets !== null) {
+                $source = new ZipArchive();
+                if ($source->open($assets, ZipArchive::RDONLY) !== true) {
+                    throw new BadRequestException('Could not read the companion assets archive.');
+                }
+                try {
+                    foreach ($archive['entries'] as $key => $i) {
+                        if (!$zip->addFromString('assets/' . $key, BackupArchive::bytes($source, $i))) {
+                            throw new BadRequestException('Could not add a file to the portable backup.');
                         }
                     }
+                } finally {
+                    $source->close();
                 }
-                $aZip->close();
             }
-        }
-
-        $manifest = json_encode([
-            'format' => 'dbi-portable-backup',
-            'version' => $meta['version'],
-            'created_at' => $meta['created_at'],
-            'database' => $meta['database'],
-            'table_count' => $meta['table_count'],
-            'asset_count' => $assetCount,
-        ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
-        $zip->addFromString('manifest.json', $manifest ?: '{}');
-        $zip->close();
-
-        $bytes = file_get_contents($tmpZip);
-        @unlink($tmpZip);
-        if ($bytes === false) {
-            throw new BadRequestException('Unable to read generated portable bundle.');
+            $manifest = json_encode([
+                'format' => 'dbi-portable-backup',
+                'version' => $meta['version'],
+                'created_at' => $meta['created_at'],
+                'database' => $meta['database'],
+                'table_count' => $meta['table_count'],
+                'asset_count' => count($archive['entries']),
+            ], JSON_THROW_ON_ERROR);
+            if (!$zip->addFromString('assets/' . BackupArchive::INDEX, $this->imageIndex($raw, $archive['images']))
+                || !$zip->addFromString('manifest.json', $manifest) || !$zip->close()) {
+                throw new BadRequestException('Unable to finish the portable backup.');
+            }
+            $bytes = file_get_contents($tmpZip);
+            if ($bytes === false) {
+                throw new BadRequestException('Unable to read generated portable bundle.');
+            }
+        } finally {
+            unset($zip);
+            @unlink($tmpZip);
         }
 
         $bundleName = preg_replace('/\.sql$/i', '', basename($path)) . '.zip';
         return ['filename' => $bundleName, 'bytes' => $bytes];
     }
 
-    /**
-     * @return array{restored_from: string, pre_restore_backup: string, verified_tables: int}
-     */
-    private function executeRestoreWithSafety(array $statements, string $sourceLabel, callable $restoreAssetsCallback): array
+    private function executeRestoreWithSafety(array $archive, string $sourceLabel, bool $crossComputer): array
     {
+        $statements = $this->validateAndParseBackup($archive['sql'], $crossComputer);
+        BackupImages::references($statements);
         $dir = $this->ensureDir();
         $lockFp = fopen($dir . DIRECTORY_SEPARATOR . 'restore.lock', 'c+');
         if ($lockFp === false || !flock($lockFp, LOCK_EX | LOCK_NB)) {
@@ -280,8 +286,9 @@ final class BackupService
         $preRestore = null;
         try {
             Logger::info('backup.restore_started', ['filename' => $sourceLabel]);
-            $preRestore = $this->createBackup('pre_restore');
             $pdo = Database::connect();
+            $previous = BackupImages::previousLinks($pdo, $archive['images']);
+            $preRestore = $this->createBackup('pre_restore');
             $this->executeStatements($pdo, $statements);
 
             $tableCount = count($pdo->query('SHOW TABLES')->fetchAll(PDO::FETCH_COLUMN));
@@ -290,12 +297,14 @@ final class BackupService
             }
             $pdo->query('SELECT COUNT(*) FROM roles')->fetchColumn();
 
-            $restoreAssetsCallback();
+            $this->restoreAssets($archive);
+            $report = BackupImages::reconcile($pdo, $archive['images'], $previous);
 
             Logger::info('backup.restore_succeeded', [
                 'filename' => $sourceLabel,
                 'pre_restore_backup' => $preRestore['filename'],
                 'verified_tables' => $tableCount,
+                'image_report' => $report,
             ]);
             AuditService::log(
                 'backup.restored',
@@ -310,6 +319,8 @@ final class BackupService
                 'restored_from' => $sourceLabel,
                 'pre_restore_backup' => $preRestore['filename'],
                 'verified_tables' => $tableCount,
+                'restored_assets' => count($archive['entries']),
+                'image_report' => $report,
             ];
         } catch (Throwable $e) {
             Logger::error('backup.restore_failed', [
@@ -324,7 +335,7 @@ final class BackupService
                     if ($preRaw !== false) {
                         $preStmts = $this->validateAndParseBackup($preRaw);
                         $this->executeStatements(Database::connect(), $preStmts);
-                        $this->restoreProductImages($prePath);
+                        $this->restoreAssets($this->localArchive($prePath));
                         Logger::info('backup.auto_recovery_succeeded', ['pre_restore_backup' => $preRestore['filename']]);
                     }
                 } catch (Throwable $recoveryErr) {
@@ -542,20 +553,6 @@ final class BackupService
         return $newKey;
     }
 
-    private function isHeaderValid(string $filePath): bool
-    {
-        $raw = @file_get_contents($filePath);
-        if ($raw === false) {
-            return false;
-        }
-        try {
-            $this->validateAndParseBackup($raw);
-            return true;
-        } catch (Throwable $e) {
-            return false;
-        }
-    }
-
     private function dumpDatabaseBody(PDO $pdo): string
     {
         $tables = $pdo->query('SHOW TABLES')->fetchAll(PDO::FETCH_COLUMN);
@@ -607,6 +604,12 @@ final class BackupService
      */
     private function executeStatements(PDO $pdo, array $statements): void
     {
+        // A backup made before WhatsApp sharing has no DROP/CREATE for this table.
+        // Never let a restored invoice inherit another customer's contact history.
+        if (!preg_grep('/^\s*CREATE\s+TABLE\s+`invoice_whatsapp_shares`/i', $statements)
+            && $pdo->query("SHOW TABLES LIKE 'invoice_whatsapp_shares'")->fetchColumn()) {
+            $pdo->exec('DELETE FROM invoice_whatsapp_shares');
+        }
         foreach ($statements as $sql) {
             $trimmed = trim($sql);
             if ($trimmed !== '') {
@@ -683,11 +686,16 @@ final class BackupService
         return $candidate;
     }
 
-    private function backupProductImages(string $sqlBackupPath): void
+    private function imageIndex(string $sql, array $images): string
     {
-        if (!class_exists(ZipArchive::class)) {
-            return;
-        }
+        return json_encode([
+            'sql_sha256' => hash('sha256', str_replace("\r\n", "\n", $sql)),
+            'images' => $images,
+        ], JSON_THROW_ON_ERROR);
+    }
+
+    private function backupProductImages(string $sqlBackupPath, string $raw): array
+    {
         $assetsBase = SettingsRepository::getAssetsDirectory();
         $assetFolders = [
             'products' => $assetsBase . DIRECTORY_SEPARATOR . 'products',
@@ -722,173 +730,71 @@ final class BackupService
         }
 
         if ($entries === []) {
-            return;
+            return [];
         }
-
+        if (!class_exists(ZipArchive::class)) {
+            throw new BadRequestException('ZIP support is required to back up the asset files.');
+        }
         $zipPath = $sqlBackupPath . '.assets.zip';
         $zip = new ZipArchive();
-        if ($zip->open($zipPath, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== true) {
-            return;
+        if ($zip->open($zipPath, ZipArchive::CREATE | ZipArchive::EXCL) !== true) {
+            throw new BadRequestException('Could not create the backup assets archive.');
         }
+        $images = [];
         foreach ($entries as $entry) {
-            $zip->addFile($entry['path'], $entry['name']);
+            if (str_starts_with($entry['name'], 'products/')) {
+                $name = basename($entry['name']);
+                $bytes = file_get_contents($entry['path']);
+                if ($bytes === false) {
+                    throw new BadRequestException('A product image could not be read.');
+                }
+                $images[$name] = BackupImages::digest($name, $bytes);
+            }
+            if (!$zip->addFile($entry['path'], $entry['name'])) {
+                throw new BadRequestException('A backup asset could not be added.');
+            }
         }
-        $zip->close();
+        if (!$zip->addFromString(BackupArchive::INDEX, $this->imageIndex($raw, $images)) || !$zip->close()) {
+            throw new BadRequestException('Could not finish the backup assets archive.');
+        }
+        return BackupArchive::read($zipPath, $raw)['images'];
     }
 
-    private function restoreProductImages(string $sqlBackupPath): void
+    private function restoreAssets(array $archive): void
     {
-        $zipPath = $sqlBackupPath . '.assets.zip';
-        if (!is_file($zipPath) || !class_exists(ZipArchive::class)) {
+        if (!$archive['entries']) {
             return;
         }
-        $this->restoreAssetsFromZip($zipPath);
-    }
-
-    private function restoreAssetsFromZip(string $zipPath): int
-    {
-        if (!is_file($zipPath) || !class_exists(ZipArchive::class)) {
-            return 0;
-        }
-
         $zip = new ZipArchive();
-        if ($zip->open($zipPath) !== true) {
+        if ($zip->open($archive['path'], ZipArchive::RDONLY) !== true) {
             throw new BadRequestException('Unable to open backup assets archive.');
         }
-
-        $assetsBase = SettingsRepository::getAssetsDirectory();
-        $targetDirs = [];
-        foreach (['products', 'documents'] as $folder) {
-            $dir = $assetsBase . DIRECTORY_SEPARATOR . $folder;
-            if (!is_dir($dir) && !@mkdir($dir, 0775, true) && !is_dir($dir)) {
-                continue;
-            }
-            $real = realpath($dir);
-            if ($real !== false) {
-                $targetDirs[$folder] = $real;
-            }
-        }
-        $realBase = realpath($assetsBase);
-        if ($realBase !== false) {
-            $targetDirs['logos'] = $realBase;
-        }
-        $configDir = SettingsRepository::getConfigDirectory();
-        if (!is_dir($configDir)) {
-            @mkdir($configDir, 0775, true);
-        }
-        $realConfigDir = realpath($configDir);
-        if ($realConfigDir !== false) {
-            $targetDirs['config'] = $realConfigDir;
-        }
-
-        $restoredCount = 0;
-        $restoredLogos = [];
-        for ($i = 0; $i < $zip->numFiles; $i++) {
-            $entryName = $zip->getNameIndex($i);
-            if (!is_string($entryName) || str_contains($entryName, '..')) {
-                continue;
-            }
-            $normalizedEntry = ltrim(str_replace('\\', '/', $entryName), '/');
-            $normalizedEntry = preg_replace('/^assets\//', '', $normalizedEntry);
-            if (!is_string($normalizedEntry)) {
-                continue;
-            }
-
-            $folder = null;
-            if (str_starts_with($normalizedEntry, 'products/')) {
-                $folder = 'products';
-            } elseif (str_starts_with($normalizedEntry, 'documents/')) {
-                $folder = 'documents';
-            } elseif (str_starts_with($normalizedEntry, 'logos/')) {
-                $folder = 'logos';
-            } elseif ($normalizedEntry === 'config/app_preferences.json') {
-                $folder = 'config';
-            }
-            if ($folder === null || !isset($targetDirs[$folder])) {
-                continue;
-            }
-
-            $base = basename($normalizedEntry);
-            if ($base === '' || $base === '.' || $base === '..' || str_ends_with($normalizedEntry, '/')) {
-                continue;
-            }
-
-            $stream = $zip->getStream($entryName);
-            if ($stream === false) {
-                continue;
-            }
-            $contents = stream_get_contents($stream);
-            fclose($stream);
-            if ($contents !== false) {
-                $destPath = $targetDirs[$folder] . DIRECTORY_SEPARATOR . $base;
-                file_put_contents($destPath, $contents, LOCK_EX);
-                $restoredCount++;
+        $base = SettingsRepository::getAssetsDirectory();
+        $logos = [];
+        try {
+            foreach ($archive['entries'] as $key => $i) {
+                [$folder, $name] = explode('/', $key, 2);
+                $dir = match ($folder) {
+                    'logos' => $base,
+                    'config' => SettingsRepository::getConfigDirectory(),
+                    default => $base . DIRECTORY_SEPARATOR . $folder,
+                };
+                if (!is_dir($dir) && !@mkdir($dir, 0775, true) && !is_dir($dir)) {
+                    throw new BadRequestException('Cannot create the backup asset folder.');
+                }
+                $dest = $dir . DIRECTORY_SEPARATOR . $name;
+                $data = BackupArchive::bytes($zip, $i);
+                if (is_link($dir) || is_link($dest) || file_put_contents($dest, $data, LOCK_EX) !== strlen($data)) {
+                    throw new BadRequestException('Cannot write a restored asset.');
+                }
                 if ($folder === 'logos') {
-                    $restoredLogos[$base] = $destPath;
+                    $logos[$name] = $dest;
                 }
             }
+        } finally {
+            $zip->close();
         }
-        $zip->close();
-
-        $this->rebindRestoredCompanyLogoPath($restoredLogos);
-        return $restoredCount;
-    }
-
-    private function restoreAssetsFromDirectory(string $assetsDir): int
-    {
-        $assetsBase = SettingsRepository::getAssetsDirectory();
-        $restoredCount = 0;
-        $restoredLogos = [];
-
-        foreach (['products', 'documents'] as $folder) {
-            $srcDir = $assetsDir . DIRECTORY_SEPARATOR . $folder;
-            $dstDir = $assetsBase . DIRECTORY_SEPARATOR . $folder;
-            if (!is_dir($srcDir)) {
-                continue;
-            }
-            if (!is_dir($dstDir)) {
-                @mkdir($dstDir, 0775, true);
-            }
-            $realDst = realpath($dstDir);
-            if ($realDst === false) {
-                continue;
-            }
-            foreach (glob($srcDir . DIRECTORY_SEPARATOR . '*') ?: [] as $file) {
-                if (is_file($file)) {
-                    @copy($file, $realDst . DIRECTORY_SEPARATOR . basename($file));
-                    $restoredCount++;
-                }
-            }
-        }
-
-        $srcLogos = $assetsDir . DIRECTORY_SEPARATOR . 'logos';
-        $realBase = realpath($assetsBase);
-        if (is_dir($srcLogos) && $realBase !== false) {
-            foreach (glob($srcLogos . DIRECTORY_SEPARATOR . '*') ?: [] as $file) {
-                if (is_file($file)) {
-                    $base = basename($file);
-                    $dest = $realBase . DIRECTORY_SEPARATOR . $base;
-                    @copy($file, $dest);
-                    $restoredLogos[$base] = $dest;
-                    $restoredCount++;
-                }
-            }
-        }
-
-        $srcConfig = $assetsDir . DIRECTORY_SEPARATOR . 'config' . DIRECTORY_SEPARATOR . 'app_preferences.json';
-        if (is_file($srcConfig)) {
-            $configDir = SettingsRepository::getConfigDirectory();
-            if (!is_dir($configDir)) {
-                @mkdir($configDir, 0775, true);
-            }
-            $realConfigDir = realpath($configDir);
-            if ($realConfigDir !== false && @copy($srcConfig, $realConfigDir . DIRECTORY_SEPARATOR . 'app_preferences.json')) {
-                $restoredCount++;
-            }
-        }
-
-        $this->rebindRestoredCompanyLogoPath($restoredLogos);
-        return $restoredCount;
+        $this->rebindRestoredCompanyLogoPath($logos);
     }
 
     /**
@@ -915,163 +821,5 @@ final class BackupService
         } catch (Throwable $e) {
             // Non-fatal if company_settings row does not exist
         }
-    }
-
-    /**
-     * @return array{format: string, sql: string, assets_zip_path: ?string, assets_dir: ?string, asset_counts: array{products: int, documents: int, logos: int}, temp_dir: ?string}
-     */
-    private function extractUploadedBackupPayload(string $backupFilePath, string $originalName, ?string $assetsFilePath): array
-    {
-        if (!is_file($backupFilePath)) {
-            throw new BadRequestException('Uploaded backup file is missing.');
-        }
-
-        $ext = strtolower(pathinfo($originalName, PATHINFO_EXTENSION));
-        $assetCounts = ['products' => 0, 'documents' => 0, 'logos' => 0, 'config' => 0];
-
-        if ($ext === 'zip') {
-            if (!class_exists(ZipArchive::class)) {
-                throw new BadRequestException('ZIP support is not available on this system.');
-            }
-            $zip = new ZipArchive();
-            if ($zip->open($backupFilePath) !== true) {
-                throw new BadRequestException('Invalid or corrupted ZIP backup archive.');
-            }
-
-            $tempDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'dbi_restore_' . bin2hex(random_bytes(6));
-            if (!@mkdir($tempDir, 0775, true) && !is_dir($tempDir)) {
-                $zip->close();
-                throw new BadRequestException('Unable to create temporary extraction directory.');
-            }
-
-            $sqlContent = null;
-            for ($i = 0; $i < $zip->numFiles; $i++) {
-                $entryName = $zip->getNameIndex($i);
-                if (!is_string($entryName) || str_contains($entryName, '..') || str_starts_with($entryName, '/') || preg_match('/^[A-Za-z]:/', $entryName) === 1) {
-                    $zip->close();
-                    $this->cleanupTempDir($tempDir);
-                    throw new BadRequestException('Backup archive contains unsafe file path.');
-                }
-
-                $norm = ltrim(str_replace('\\', '/', $entryName), '/');
-                if (str_ends_with($norm, '/')) {
-                    continue;
-                }
-
-                if ($sqlContent === null && (strtolower($norm) === 'backup.sql' || (!str_contains($norm, '/') && str_ends_with(strtolower($norm), '.sql')))) {
-                    $s = $zip->getStream($entryName);
-                    if ($s !== false) {
-                        $sqlContent = stream_get_contents($s) ?: null;
-                        fclose($s);
-                    }
-                    continue;
-                }
-
-                $sub = preg_replace('/^assets\//', '', $norm);
-                $folder = null;
-                if (is_string($sub) && str_starts_with($sub, 'products/')) {
-                    $folder = 'products';
-                } elseif (is_string($sub) && str_starts_with($sub, 'documents/')) {
-                    $folder = 'documents';
-                } elseif (is_string($sub) && str_starts_with($sub, 'logos/')) {
-                    $folder = 'logos';
-                } elseif ($sub === 'config/app_preferences.json') {
-                    $folder = 'config';
-                }
-                if ($folder !== null) {
-                    $base = basename($sub);
-                    if ($base !== '' && $base !== '.' && $base !== '..') {
-                        $destDir = $tempDir . DIRECTORY_SEPARATOR . $folder;
-                        if (!is_dir($destDir)) {
-                            @mkdir($destDir, 0775, true);
-                        }
-                        $s = $zip->getStream($entryName);
-                        if ($s !== false) {
-                            $data = stream_get_contents($s);
-                            fclose($s);
-                            if ($data !== false) {
-                                file_put_contents($destDir . DIRECTORY_SEPARATOR . $base, $data, LOCK_EX);
-                                $assetCounts[$folder]++;
-                            }
-                        }
-                    }
-                }
-            }
-            $zip->close();
-
-            if ($sqlContent === null) {
-                $this->cleanupTempDir($tempDir);
-                throw new BadRequestException('Portable ZIP archive does not contain a backup .sql file.');
-            }
-
-            return [
-                'format' => 'portable_zip',
-                'sql' => $sqlContent,
-                'assets_zip_path' => null,
-                'assets_dir' => $tempDir,
-                'asset_counts' => $assetCounts,
-                'temp_dir' => $tempDir,
-            ];
-        }
-
-        if ($ext !== 'sql') {
-            throw new BadRequestException('Unsupported backup file type. Please select a .zip portable backup or .sql backup file.');
-        }
-
-        $sqlContent = file_get_contents($backupFilePath);
-        if ($sqlContent === false) {
-            throw new BadRequestException('Unable to read uploaded .sql backup file.');
-        }
-
-        if ($assetsFilePath !== null && is_file($assetsFilePath) && class_exists(ZipArchive::class)) {
-            $aZip = new ZipArchive();
-            if ($aZip->open($assetsFilePath) !== true) {
-                throw new BadRequestException('Invalid or corrupted companion assets ZIP archive.');
-            }
-            for ($i = 0; $i < $aZip->numFiles; $i++) {
-                $entryName = $aZip->getNameIndex($i);
-                if (!is_string($entryName) || str_contains($entryName, '..')) {
-                    $aZip->close();
-                    throw new BadRequestException('Assets archive contains unsafe file path.');
-                }
-                $norm = ltrim(str_replace('\\', '/', $entryName), '/');
-                if (str_starts_with($norm, 'products/') && !str_ends_with($norm, '/')) {
-                    $assetCounts['products']++;
-                } elseif (str_starts_with($norm, 'documents/') && !str_ends_with($norm, '/')) {
-                    $assetCounts['documents']++;
-                } elseif (str_starts_with($norm, 'logos/') && !str_ends_with($norm, '/')) {
-                    $assetCounts['logos']++;
-                }
-            }
-            $aZip->close();
-        }
-
-        return [
-            'format' => 'sql',
-            'sql' => $sqlContent,
-            'assets_zip_path' => $assetsFilePath,
-            'assets_dir' => null,
-            'asset_counts' => $assetCounts,
-            'temp_dir' => null,
-        ];
-    }
-
-    private function cleanupTempDir(?string $dir): void
-    {
-        if ($dir === null || !is_dir($dir)) {
-            return;
-        }
-        $it = new \RecursiveIteratorIterator(
-            new \RecursiveDirectoryIterator($dir, \FilesystemIterator::SKIP_DOTS),
-            \RecursiveIteratorIterator::CHILD_FIRST
-        );
-        foreach ($it as $file) {
-            if ($file->isDir()) {
-                @rmdir($file->getPathname());
-            } else {
-                @unlink($file->getPathname());
-            }
-        }
-        @rmdir($dir);
     }
 }

@@ -4,6 +4,11 @@ import { apiClient } from '../../services/api';
 
 const imageBlobCache = new Map();
 
+export function clearProductImageCache() {
+  for (const url of imageBlobCache.values()) URL.revokeObjectURL(url);
+  imageBlobCache.clear();
+}
+
 const SIZE_CLASSES = {
   xs: 'h-8 w-8 rounded-md',
   sm: 'h-10 w-10 rounded-lg',

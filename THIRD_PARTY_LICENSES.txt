@@ -22,3 +22,8 @@ This distribution bundles or depends on the following third-party components:
 
 5. Frontend Packages
    React, Vite, Tailwind CSS, Axios, React Router, Zustand, Recharts, Lucide React, React Hook Form, Zod (MIT License).
+
+6. WhatsApp logo
+   Vector path from Simple Icons 13.21.0 (CC0-1.0).
+   https://cdn.jsdelivr.net/npm/simple-icons@13.21.0/icons/whatsapp.svg
+   WhatsApp is a trademark of WhatsApp LLC.

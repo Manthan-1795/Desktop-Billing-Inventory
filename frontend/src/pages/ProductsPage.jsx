@@ -185,7 +185,6 @@ export default function ProductsPage() {
   const baseProfitPercent = watch('profit_percent');
   const baseSellingPrice = watch('selling_price');
   const baseOpeningStock = watch('opening_stock');
-  const baseIsTaxInclusive = watch('is_tax_inclusive');
 
   useEffect(() => {
     if (!formOpen || isSellingOverridden) return;
@@ -875,7 +874,7 @@ export default function ProductsPage() {
     <div className="space-y-6">
       <PageHeader
         title="Products"
-        description="Manage product catalog, pricing, GST rates, and stock thresholds."
+        description="Manage product catalog, pricing, purchase taxes, and stock thresholds."
         actions={
           <div className="flex flex-wrap items-center gap-2">
             <Button variant="outline" size="md" onClick={() => setA4SheetOpen(true)}>
@@ -1647,7 +1646,7 @@ export default function ProductsPage() {
           <div className="space-y-3 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)]/15 p-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h4 className="text-xs font-semibold uppercase tracking-wide text-[var(--text-primary)]">
-                4. Pricing, Profit &amp; Tax
+                4. Pricing, Profit &amp; Purchase Tax
               </h4>
               <div className="flex items-center gap-2">
                 {isSellingOverridden ? (
@@ -1726,7 +1725,7 @@ export default function ProductsPage() {
                 {...register('mrp')}
               />
               <Input
-                label="GST Rate (%)"
+                label="Purchase GST Rate (%)"
                 type="number"
                 step="0.01"
                 required
@@ -1734,7 +1733,7 @@ export default function ProductsPage() {
                 {...register('gst_rate')}
               />
               <Select
-                label="Tax Type"
+                label="Purchase Tax Type"
                 required
                 error={errors.tax_type?.message}
                 options={[
@@ -1774,7 +1773,7 @@ export default function ProductsPage() {
                 Product Financial Summary
               </h4>
               <span className="text-[11px] text-[var(--text-muted)]">
-                {baseIsTaxInclusive ? 'GST-inclusive selling prices' : 'GST-exclusive selling prices'} · Estimated on current stock
+                Based on selling prices and current stock
               </span>
             </div>
             <div className="grid gap-3 sm:grid-cols-3">
@@ -1827,7 +1826,6 @@ export default function ProductsPage() {
           <Textarea label="Description" rows={2} {...register('description')} />
 
           <div className="flex flex-wrap gap-6">
-            <Checkbox label="Tax Inclusive Pricing" {...register('is_tax_inclusive')} />
             <Checkbox label="Active Product" {...register('is_active')} />
           </div>
         </form>
@@ -1918,7 +1916,7 @@ export default function ProductsPage() {
                 </p>
               </div>
               <div>
-                <span className="text-[var(--text-muted)]">GST / HSN</span>
+                <span className="text-[var(--text-muted)]">Purchase GST / HSN</span>
                 <p className="mt-0.5 font-semibold text-[var(--text-primary)]">
                   {Number(detailProduct.gst_rate)}% ({detailProduct.tax_type}) {detailProduct.hsn_code ? `· ${detailProduct.hsn_code}` : ''}
                 </p>

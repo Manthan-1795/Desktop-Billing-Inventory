@@ -24,7 +24,7 @@ function resolvePhpSource() {
   } catch {
     // ignore
   }
-  throw new Error('Could not locate PHP 8.4 source directory. Set PHP_SOURCE_DIR.');
+  return null;
 }
 
 function resolveMysqlSource() {
@@ -35,7 +35,7 @@ function resolveMysqlSource() {
   if (fs.existsSync(path.join(defaultMysql, 'bin', 'mysqld.exe'))) {
     return defaultMysql;
   }
-  throw new Error('Could not locate MySQL 8.4 source directory. Set MYSQL_SOURCE_DIR.');
+  return null;
 }
 
 function crc32(buf) {
@@ -223,22 +223,42 @@ function stageBackend(destBackend) {
 }
 
 console.log('Preparing production runtime staging directory...');
-fs.rmSync(outDir, { recursive: true, force: true });
 fs.mkdirSync(outDir, { recursive: true });
 
+const destPhp = path.join(outDir, 'runtime', 'php');
+const destMysql = path.join(outDir, 'runtime', 'mysql');
+const destBackend = path.join(outDir, 'backend');
+
 const phpSource = resolvePhpSource();
+if (phpSource) {
+  console.log(`Staging PHP from ${phpSource}`);
+  fs.rmSync(destPhp, { recursive: true, force: true });
+  stagePhp(phpSource, destPhp);
+} else if (fs.existsSync(path.join(destPhp, 'php.exe'))) {
+  console.log('Using existing staged PHP runtime in build-resources/runtime/php');
+} else {
+  throw new Error('Could not locate PHP 8.4 source directory or existing staged runtime. Set PHP_SOURCE_DIR.');
+}
+
 const mysqlSource = resolveMysqlSource();
+if (mysqlSource) {
+  console.log(`Staging MySQL from ${mysqlSource}`);
+  fs.rmSync(destMysql, { recursive: true, force: true });
+  stageMysql(mysqlSource, destMysql);
+} else if (fs.existsSync(path.join(destMysql, 'bin', 'mysqld.exe'))) {
+  console.log('Using existing staged MySQL runtime in build-resources/runtime/mysql');
+} else {
+  throw new Error('Could not locate MySQL 8.4 source directory or existing staged runtime. Set MYSQL_SOURCE_DIR.');
+}
 
-console.log(`Staging PHP from ${phpSource}`);
-stagePhp(phpSource, path.join(outDir, 'runtime', 'php'));
+console.log('Staging fresh PHP backend (production dependencies only)...');
+fs.rmSync(destBackend, { recursive: true, force: true });
+stageBackend(destBackend);
 
-console.log(`Staging MySQL from ${mysqlSource}`);
-stageMysql(mysqlSource, path.join(outDir, 'runtime', 'mysql'));
-
-console.log('Staging PHP backend (production dependencies only)...');
-stageBackend(path.join(outDir, 'backend'));
-
-console.log('Generating application icon...');
-writeIcoFromPng(createSolidPng(256), path.join(outDir, 'icon.ico'));
+const iconPath = path.join(outDir, 'icon.ico');
+if (!fs.existsSync(iconPath)) {
+  console.log('Generating application icon...');
+  writeIcoFromPng(createSolidPng(256), iconPath);
+}
 
 console.log('Runtime staging complete.');

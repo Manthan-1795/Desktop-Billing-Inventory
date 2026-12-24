@@ -122,7 +122,7 @@ try {
         $purId = (int) $pur['id'];
         $purItemId = (int) $pur['items'][0]['id'];
 
-        // Invoice 4 units @ 200 + 18% GST = 944.00 => stock becomes 11.000
+        // Invoice 4 units @ 200 = 800.00 => stock becomes 11.000
         $inv = $invService->create([
             'customer_id' => $custId,
             'invoice_date' => $today,
@@ -132,11 +132,11 @@ try {
         $invId = (int) $inv['id'];
         $invItemId = (int) $inv['items'][0]['id'];
 
-        // Partial & multiple customer payments (300 + 200 = 500, balance = 444)
+        // Partial & multiple customer payments (300 + 200 = 500, balance = 300)
         $p1 = $payService->recordCustomerPayment(['invoice_id' => $invId, 'payment_date' => $today, 'amount' => '300.00', 'payment_method' => 'cash']);
         $p2 = $payService->recordCustomerPayment(['invoice_id' => $invId, 'payment_date' => $today, 'amount' => '200.00', 'payment_method' => 'upi']);
         $invAfterPay = $invService->getDetail($invId);
-        assertFin($invAfterPay['paid_amount'] === '500.00' && $invAfterPay['balance_amount'] === '444.00' && $invAfterPay['payment_status'] === 'partial', 'Partial & multiple customer payments update invoice balance');
+        assertFin($invAfterPay['paid_amount'] === '500.00' && $invAfterPay['balance_amount'] === '300.00' && $invAfterPay['payment_status'] === 'partial', 'Partial & multiple customer payments update invoice balance');
 
         // Overpayment prevented
         $overPay = false;
@@ -147,9 +147,9 @@ try {
         }
         assertFin($overPay, 'Customer overpayment prevented with 422');
 
-        // Reverse payment p2 -> paid becomes 300, balance 644; duplicate reverse 409
+        // Reverse payment p2 -> paid becomes 300, balance 500; duplicate reverse 409
         $payService->reverseCustomerPayment((int) $p2['id']);
-        assertFin($invService->getDetail($invId)['balance_amount'] === '644.00', 'Customer payment reversal restores invoice balance');
+        assertFin($invService->getDetail($invId)['balance_amount'] === '500.00', 'Customer payment reversal restores invoice balance');
         $dupRev = false;
         try {
             $payService->reverseCustomerPayment((int) $p2['id']);
@@ -170,14 +170,14 @@ try {
             'return_date' => $today,
             'items' => [['invoice_item_id' => $invItemId, 'quantity' => 1, 'restock' => true]],
         ]);
-        assertFin($sr1['total_amount'] === '236.00' && (string) $prodRepo->findById($prodId)['current_stock'] === '12', 'Sales return calculates GST credit (236.00) and restocks inventory');
+        assertFin($sr1['total_amount'] === '200.00' && (string) $prodRepo->findById($prodId)['current_stock'] === '12', 'Sales return credits the selling price (200.00) and restocks inventory');
 
         $sr2 = $retService->createSalesReturn([
             'invoice_id' => $invId,
             'return_date' => $today,
             'items' => [['invoice_item_id' => $invItemId, 'quantity' => 1, 'restock' => false]],
         ]);
-        assertFin($sr2['total_amount'] === '236.00' && (string) $prodRepo->findById($prodId)['current_stock'] === '12', 'Damaged/non-restockable sales return does not increase sellable stock');
+        assertFin($sr2['total_amount'] === '200.00' && (string) $prodRepo->findById($prodId)['current_stock'] === '12', 'Damaged/non-restockable sales return does not increase sellable stock');
 
         // Over-return prevention (only 2 of 4 left)
         $overSr = false;
@@ -214,14 +214,14 @@ try {
         assertFin($overPr, 'Purchase over-return prevented with 422');
 
         // Dashboard balance compatibility:
-        // Invoice 944 - paid 300 - returns 472 = +172.00 receivable
+        // Invoice 800 - paid 300 - returns 400 = +100.00 receivable
         // Purchase 590 - paid 0 - returns 236 = +354.00 payable
         $dash = $dashService->getDashboardData('7d');
         $recvDeltaCents = (int) round(((float) ($dash['summary']['customer_receivables'] ?? 0)) * 100) - $baseReceivableCents;
         $payDeltaCents = (int) round(((float) ($dash['summary']['supplier_payables'] ?? 0)) * 100) - $basePayableCents;
         assertFin(
-            $recvDeltaCents === 17200 && $payDeltaCents === 35400,
-            'Dashboard receivables (172.00) and payables (354.00) account for payments and returns'
+            $recvDeltaCents === 10000 && $payDeltaCents === 35400,
+            'Dashboard receivables (100.00) and payables (354.00) account for payments and returns'
         );
 
         // Expense creation, validation & filtering

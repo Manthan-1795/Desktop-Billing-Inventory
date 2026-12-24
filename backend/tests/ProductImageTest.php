@@ -6,6 +6,7 @@ require_once dirname(__DIR__) . '/vendor/autoload.php';
 
 use App\Config\Database;
 use App\Config\Env;
+use App\Exceptions\BadRequestException;
 use App\Exceptions\NotFoundException;
 use App\Exceptions\UnauthorizedException;
 use App\Exceptions\ValidationException;
@@ -148,6 +149,63 @@ try {
     $createdBackupIds[] = $backup['filename'];
     $assetsZip = $_ENV['APP_BACKUP_DIR'] . DIRECTORY_SEPARATOR . $backup['filename'] . '.assets.zip';
     assertImg(is_file($assetsZip), 'Backup creates companion .assets.zip containing product images');
+    $sqlPath = $_ENV['APP_BACKUP_DIR'] . DIRECTORY_SEPARATOR . $backup['filename'];
+    $preview = $backupService->inspectUploadedBackup($sqlPath, $backup['filename'], $assetsZip);
+    assertImg($preview['image_report']['linked'] === 1 && !isset($preview['statements']),
+        'Inspection verifies the product link without returning SQL data');
+    $withoutZip = $backupService->inspectUploadedBackup($sqlPath, $backup['filename']);
+    assertImg(in_array($prodId, $withoutZip['image_report']['missing_product_ids'], true),
+        'SQL-only inspection warns even when the image exists on this computer');
+    $bundle = $backupService->getPortableBundleBytes($backup['filename']);
+    $bundlePath = $tmpRoot . '/bundle.zip';
+    file_put_contents($bundlePath, $bundle['bytes']);
+    $portable = $backupService->inspectUploadedBackup($bundlePath, 'bundle.zip');
+    assertImg($portable['image_report'] === $preview['image_report'], 'Portable and companion ZIP reports agree');
+
+    $zip = new ZipArchive();
+    $zip->open($bundlePath);
+    $zip->deleteName('assets/products/' . $secondImgName);
+    $zip->close();
+    $rejected = false;
+    try {
+        $backupService->inspectUploadedBackup($bundlePath, 'bundle.zip');
+    } catch (BadRequestException) {
+        $rejected = true;
+    }
+    assertImg($rejected, 'A missing indexed image is rejected before restore');
+
+    // Reproduce an older SQL dump containing NULL while its ZIP still has the product photo.
+    $setPath = $pdo->prepare('UPDATE products SET image_path = ? WHERE id = ?');
+    $setPath->execute([null, $prodId]);
+    $broken = $backupService->createBackup('unlinked');
+    $createdBackupIds[] = $broken['filename'];
+    $brokenSql = $_ENV['APP_BACKUP_DIR'] . DIRECTORY_SEPARATOR . $broken['filename'];
+    assertImg($broken['image_report']['unmatched'] === 1 && $broken['image_report']['linked'] === 0,
+        'Backup warns when a file exists without a database link');
+    $rejected = false;
+    try {
+        $backupService->inspectUploadedBackup($brokenSql, 'wrong.sql', $assetsZip);
+    } catch (BadRequestException) {
+        $rejected = true;
+    }
+    assertImg($rejected, 'Mismatched SQL and companion archives are rejected');
+    $legacy = $tmpRoot . '/legacy.zip';
+    $zip->open($legacy, ZipArchive::CREATE);
+    $zip->addFile($resolved2['path'], 'products/' . $secondImgName);
+    $zip->close();
+    $setPath->execute([$secondImgName, $prodId]);
+    $rename = $pdo->prepare('UPDATE products SET name = ? WHERE id = ?');
+    $rename->execute(['Unrelated product', $prodId]);
+    $refused = $backupService->restoreUploadedBackup($brokenSql, 'old.sql', $legacy);
+    $createdBackupIds[] = $refused['pre_restore_backup'];
+    assertImg($refused['image_report']['relinked'] === 0 && $productService->getDetail($prodId)['image_path'] === null,
+        'The same product ID with a different name is not enough to assign an image');
+    $setPath->execute([$secondImgName, $prodId]);
+    $repaired = $backupService->restoreUploadedBackup($brokenSql, 'old.sql', $legacy);
+    $createdBackupIds[] = $repaired['pre_restore_backup'];
+    assertImg($repaired['image_report']['relinked'] === 1 && $repaired['image_report']['unmatched'] === 0
+        && $productService->getDetail($prodId)['image_path'] === $secondImgName,
+        'Legacy restore reconnects a verified previous link when the exact image is in the archive');
 
     // Simulate deleted image file on disk before restore
     @unlink($resolved2['path']);
@@ -184,10 +242,10 @@ try {
         $it = new RecursiveDirectoryIterator($tmpRoot, RecursiveDirectoryIterator::SKIP_DOTS);
         $files = new RecursiveIteratorIterator($it, RecursiveIteratorIterator::CHILD_FIRST);
         foreach ($files as $file) {
-            if ($file->isDir()) {
-                @rmdir($file->getRealPath());
+            if ($file->isDir() && !$file->isLink()) {
+                @rmdir($file->getPathname());
             } else {
-                @unlink($file->getRealPath());
+                @unlink($file->getPathname());
             }
         }
         @rmdir($tmpRoot);

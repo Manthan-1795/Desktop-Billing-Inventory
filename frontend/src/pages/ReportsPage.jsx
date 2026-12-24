@@ -119,8 +119,6 @@ export default function ReportsPage() {
           { key: 'product_name', header: 'Product' },
           { key: 'sku', header: 'SKU' },
           { key: 'quantity_sold', header: 'Qty Sold' },
-          { key: 'taxable_amount', header: 'Taxable' },
-          { key: 'gst_amount', header: 'GST' },
           { key: 'total_amount', header: 'Total' },
         ],
         data.by_product.items
@@ -380,8 +378,6 @@ export default function ReportsPage() {
                   { key: 'product_name', header: 'Product' },
                   { key: 'sku', header: 'SKU' },
                   { key: 'quantity_sold', header: 'Qty', align: 'right', render: (r) => `${formatQuantity(r.quantity_sold)} ${r.unit_short_name}` },
-                  { key: 'taxable_amount', header: 'Taxable', align: 'right', render: (r) => formatCurrency(r.taxable_amount) },
-                  { key: 'gst_amount', header: 'GST', align: 'right', render: (r) => formatCurrency(r.gst_amount) },
                   { key: 'total_amount', header: 'Total', align: 'right', render: (r) => formatCurrency(r.total_amount) },
                 ]}
                 data={data.by_product?.items || []}

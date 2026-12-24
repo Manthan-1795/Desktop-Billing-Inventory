@@ -284,9 +284,9 @@ try {
         $files = new RecursiveIteratorIterator($it, RecursiveIteratorIterator::CHILD_FIRST);
         foreach ($files as $file) {
             if ($file->isDir()) {
-                @rmdir($file->getRealPath());
+                @rmdir($file->getPathname());
             } else {
-                @unlink($file->getRealPath());
+                @unlink($file->getPathname());
             }
         }
         @rmdir($tmpRoot);

@@ -71,19 +71,19 @@ export async function updateApplicationSettings(payload) {
 }
 
 export async function fetchBackupHistory() {
-  const res = await apiClient.get('/v1/backup/history');
+  const res = await apiClient.get('/v1/backup/history', { timeout: 120000 });
   return res.data?.data?.items || [];
 }
 
 export async function createManualBackup() {
-  const res = await apiClient.post('/v1/backup');
+  const res = await apiClient.post('/v1/backup', {}, { timeout: 120000 });
   return res.data?.data;
 }
 
 export async function restoreFromBackup(id) {
   const res = await apiClient.post(`/v1/backup/${encodeURIComponent(id)}/restore`, {
     confirm: true,
-  });
+  }, { timeout: 120000 });
   return res.data?.data;
 }
 
@@ -94,6 +94,7 @@ export async function inspectUploadedBackup(backupFile, assetsFile = null) {
     formData.append('assets_file', assetsFile);
   }
   const res = await apiClient.post('/v1/backup/inspect', formData, {
+    timeout: 120000,
     headers: { 'Content-Type': 'multipart/form-data' },
   });
   return res.data?.data;
@@ -107,6 +108,7 @@ export async function restoreFromUploadedBackup(backupFile, assetsFile = null) {
     formData.append('assets_file', assetsFile);
   }
   const res = await apiClient.post('/v1/backup/restore-upload', formData, {
+    timeout: 120000,
     headers: { 'Content-Type': 'multipart/form-data' },
   });
   return res.data?.data;
@@ -114,6 +116,7 @@ export async function restoreFromUploadedBackup(backupFile, assetsFile = null) {
 
 export async function downloadPortableBackupBundle(id) {
   const res = await apiClient.get(`/v1/backup/${encodeURIComponent(id)}/bundle`, {
+    timeout: 120000,
     responseType: 'blob',
   });
   const url = URL.createObjectURL(res.data);

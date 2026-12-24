@@ -11,9 +11,25 @@ export async function fetchInvoiceDetail(id) {
   return res.data?.data;
 }
 
+export async function fetchWhatsAppOptions() {
+  return (await apiClient.get('/v1/whatsapp/settings')).data.data;
+}
+
+export async function refreshInvoicePdf(id) {
+  return (await apiClient.post('/v1/invoices/' + id + '/save-pdf', {}, { timeout: 60000 })).data.data;
+}
+
+export async function prepareInvoiceShare(id) {
+  return (await apiClient.post('/v1/invoices/' + id + '/whatsapp/prepare', {}, { timeout: 60000 })).data.data;
+}
+
+export async function copyInvoicePdf(id) {
+  return (await apiClient.post('/v1/invoices/' + id + '/whatsapp/copy-pdf', {}, { timeout: 60000 })).data.data;
+}
+
 export async function createInvoice(payload, idempotencyKey = null) {
   const headers = idempotencyKey ? { 'X-Idempotency-Key': idempotencyKey } : undefined;
-  const res = await apiClient.post('/v1/invoices', payload, { headers });
+  const res = await apiClient.post('/v1/invoices', payload, { headers, timeout: 60000 });
   return res.data;
 }
 
@@ -24,7 +40,7 @@ export async function updateInvoiceDraft(id, payload) {
 
 export async function finalizeInvoice(id, idempotencyKey = null) {
   const headers = idempotencyKey ? { 'X-Idempotency-Key': idempotencyKey } : undefined;
-  const res = await apiClient.patch(`/v1/invoices/${id}/finalize`, null, { headers });
+  const res = await apiClient.patch(`/v1/invoices/${id}/finalize`, {}, { headers, timeout: 60000 });
   return res.data;
 }
 
@@ -48,6 +64,7 @@ export function getInvoicePrintUrl(id) {
 export async function downloadInvoicePdf(id, filename = `invoice-${id}.pdf`) {
   const res = await apiClient.get(`/v1/invoices/${id}/pdf?download=1`, {
     responseType: 'blob',
+    timeout: 60000,
   });
   const blobUrl = URL.createObjectURL(res.data);
   const link = document.createElement('a');

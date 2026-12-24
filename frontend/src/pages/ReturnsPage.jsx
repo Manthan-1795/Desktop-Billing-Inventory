@@ -523,7 +523,7 @@ export default function ReturnsPage() {
                   render: (r) => formatVariantLabel(r.size_snapshot, r.colour_snapshot) || 'Default',
                 },
                 { key: 'quantity', header: 'Qty', align: 'right', render: (r) => `${formatQuantity(r.quantity)} ${r.unit_short_name}` },
-                { key: 'taxable_amount', header: 'Taxable', align: 'right', render: (r) => formatCurrency(r.taxable_amount) },
+                ...(tab === 'sales' ? [] : [{ key: 'taxable_amount', header: 'Taxable', align: 'right', render: (r) => formatCurrency(r.taxable_amount) }]),
                 { key: 'line_total', header: 'Total', align: 'right', render: (r) => formatCurrency(r.line_total) },
               ]}
               data={detail.items || []}

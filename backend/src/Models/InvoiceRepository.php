@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace App\Models;
 
+use App\Services\SalePricing;
+
 final class InvoiceRepository extends BaseRepository
 {
     private const SORT_MAP = [
@@ -167,6 +169,16 @@ final class InvoiceRepository extends BaseRepository
         );
     }
 
+    public function findWithItems(int $id): ?array
+    {
+        $invoice = $this->findById($id);
+        if ($invoice === null) {
+            return null;
+        }
+        $invoice['items'] = $this->getItems($id);
+        return $invoice['status'] === 'draft' ? SalePricing::draft($invoice, $invoice['items']) : $invoice;
+    }
+
     public function findByIdForUpdate(int $id): ?array
     {
         return $this->fetchOne('SELECT * FROM invoices WHERE id = :id FOR UPDATE', ['id' => $id]);
@@ -312,13 +324,13 @@ final class InvoiceRepository extends BaseRepository
     {
         $this->execute(
             'INSERT INTO invoices (
-                customer_id, invoice_number, invoice_date, due_date, supply_type, is_tax_inclusive,
+                customer_id, invoice_number, invoice_date, due_date,
                 customer_name_snapshot, customer_gstin_snapshot, customer_state_code_snapshot,
                 subtotal, discount_type, discount_value, discount_amount, taxable_amount,
                 cgst_amount, sgst_amount, igst_amount, round_off, total_amount,
                 paid_amount, balance_amount, payment_status, status, notes, business_profile_snapshot
              ) VALUES (
-                :customer_id, :invoice_number, :invoice_date, :due_date, :supply_type, :is_tax_inclusive,
+                :customer_id, :invoice_number, :invoice_date, :due_date,
                 :customer_name_snapshot, :customer_gstin_snapshot, :customer_state_code_snapshot,
                 :subtotal, :discount_type, :discount_value, :discount_amount, :taxable_amount,
                 :cgst_amount, :sgst_amount, :igst_amount, :round_off, :total_amount,
@@ -329,8 +341,6 @@ final class InvoiceRepository extends BaseRepository
                 'invoice_number' => $data['invoice_number'],
                 'invoice_date' => $data['invoice_date'],
                 'due_date' => $data['due_date'],
-                'supply_type' => $data['supply_type'],
-                'is_tax_inclusive' => $data['is_tax_inclusive'] ? 1 : 0,
                 'customer_name_snapshot' => $data['customer_name_snapshot'],
                 'customer_gstin_snapshot' => $data['customer_gstin_snapshot'],
                 'customer_state_code_snapshot' => $data['customer_state_code_snapshot'],
@@ -361,8 +371,7 @@ final class InvoiceRepository extends BaseRepository
                 customer_id = :customer_id,
                 invoice_date = :invoice_date,
                 due_date = :due_date,
-                supply_type = :supply_type,
-                is_tax_inclusive = :is_tax_inclusive,
+                supply_type = DEFAULT, is_tax_inclusive = 0,
                 customer_name_snapshot = :customer_name_snapshot,
                 customer_gstin_snapshot = :customer_gstin_snapshot,
                 customer_state_code_snapshot = :customer_state_code_snapshot,
@@ -384,8 +393,6 @@ final class InvoiceRepository extends BaseRepository
                 'customer_id' => $data['customer_id'],
                 'invoice_date' => $data['invoice_date'],
                 'due_date' => $data['due_date'],
-                'supply_type' => $data['supply_type'],
-                'is_tax_inclusive' => $data['is_tax_inclusive'] ? 1 : 0,
                 'customer_name_snapshot' => $data['customer_name_snapshot'],
                 'customer_gstin_snapshot' => $data['customer_gstin_snapshot'],
                 'customer_state_code_snapshot' => $data['customer_state_code_snapshot'],
@@ -449,6 +456,25 @@ final class InvoiceRepository extends BaseRepository
                 'sgst_amount' => $item['sgst_amount'],
                 'igst_amount' => $item['igst_amount'],
                 'line_total' => $item['line_total'],
+            ]
+        );
+    }
+
+    /** Reprice a locked legacy draft without deleting or recreating its lines. */
+    public function updateDraftLinePrice(int $invoiceId, array $item): void
+    {
+        $this->execute(
+            "UPDATE invoice_items ii
+             INNER JOIN invoices i ON i.id = ii.invoice_id
+             SET ii.tax_type = 'non_gst', ii.is_tax_inclusive = 0,
+                 ii.gst_rate = 0, ii.cgst_rate = 0, ii.sgst_rate = 0, ii.igst_rate = 0,
+                 ii.cgst_amount = 0, ii.sgst_amount = 0, ii.igst_amount = 0,
+                 ii.discount_amount = :discount, ii.taxable_amount = :net, ii.line_total = :total
+             WHERE i.status = 'draft' AND i.id = :invoice_id AND ii.id = :id",
+            [
+                'invoice_id' => $invoiceId, 'id' => $item['id'],
+                'discount' => $item['discount_amount'], 'net' => $item['taxable_amount'],
+                'total' => $item['line_total'],
             ]
         );
     }

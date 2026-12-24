@@ -1,4 +1,6 @@
-const { app, BrowserWindow, dialog, ipcMain } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, shell } = require('electron');
+const { openChat, closeChat } = require('./whatsapp');
+const fs = require('node:fs');
 const path = require('node:path');
 const { ProductionRuntimeManager } = require('./runtimeManager');
 
@@ -77,11 +79,31 @@ function createMainWindow() {
 
   mainWindow.on('closed', () => {
     mainWindow = null;
+    closeChat();
   });
 }
 
 if (gotInstanceLock) {
   app.whenReady().then(() => {
+  // Only the billing window may open a fixed WhatsApp chat URL or reveal a saved PDF.
+  ipcMain.handle('invoice:show-pdf', (event, filename) => {
+    if (event.senderFrame !== mainWindow?.webContents.mainFrame ||
+        typeof filename !== 'string' || !/^[a-zA-Z0-9_-]{1,100}\.pdf$/.test(filename)) {
+      throw new Error('Invalid invoice PDF.');
+    }
+    const folder = path.join(runtimeManager?.userDataRoot || path.join(app.getPath('appData'), 'DesktopBillingInventory'), 'invoices');
+    const file = path.join(folder, filename);
+    if (!fs.lstatSync(file).isFile() || path.dirname(fs.realpathSync(file)) !== fs.realpathSync(folder)) {
+      throw new Error('Invoice file unavailable.');
+    }
+    shell.showItemInFolder(file);
+  });
+  ipcMain.handle('invoice:whatsapp', async (event, phone, message) => {
+    if (event.senderFrame !== mainWindow?.webContents.mainFrame) {
+      throw new Error('Invalid WhatsApp request.');
+    }
+    return openChat(phone, message);
+  });
   ipcMain.handle('invoice:print', async (_event, payload) => {
     const rawId = typeof payload === 'object' && payload !== null ? payload.invoiceId : payload;
     const rawToken = typeof payload === 'object' && payload !== null ? payload.token : null;

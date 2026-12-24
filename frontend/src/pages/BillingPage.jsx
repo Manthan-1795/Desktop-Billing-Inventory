@@ -8,6 +8,7 @@ import {
   CardHeader,
   CardTitle,
   Checkbox,
+  ConfirmDialog,
   ErrorState,
   IconButton,
   Input,
@@ -26,84 +27,19 @@ import {
   fetchInvoiceDetail,
   finalizeInvoice,
   printInvoiceDocument,
+  refreshInvoicePdf,
   updateInvoiceDraft,
 } from '../services/invoiceService';
 import { recordCustomerPayment } from '../services/financeService';
 import { BillingSalesReturnModal } from '../components/BillingSalesReturnModal';
+import { InvoiceWhatsApp, useWhatsAppOptions, WhatsAppButton } from '../components/InvoiceWhatsApp';
 import { normalizeApiError } from '../services/api';
 import { executeIdempotentRequest } from '../utils/idempotency';
 import { mergeOrAddBillingItem, mergeRowOnVariantSelection } from '../utils/billingItems';
 import { useToastStore } from '../stores/toastStore';
 import { formatCurrency, formatQuantity } from '../utils/formatters';
 import { getTodayDateStr, isNotFutureDate, isValidDateStr } from '../utils/validators';
-
-function computeBillingPreview(items, supplyType, isTaxInclusive, discountType, discountValue, autoRoundOff) {
-  let subtotal = 0;
-  let itemDiscount = 0;
-  let taxableTotal = 0;
-  let cgstTotal = 0;
-  let sgstTotal = 0;
-  let igstTotal = 0;
-  let lineTotalSum = 0;
-
-  for (const row of items) {
-    const qty = Number(row.quantity || 0);
-    const price = Number(row.unit_price || 0);
-    const discPct = Number(row.discount_percent || 0);
-    const gstRate = row.tax_type === 'taxable' ? Number(row.gst_rate || 0) : 0;
-
-    const gross = qty * price;
-    const disc = gross * (discPct / 100);
-    const net = Math.max(0, gross - disc);
-
-    let taxable = net;
-    let tax = 0;
-    let lineTotal = net;
-
-    if (isTaxInclusive && gstRate > 0) {
-      taxable = net / (1 + gstRate / 100);
-      tax = net - taxable;
-      lineTotal = net;
-    } else if (gstRate > 0) {
-      tax = taxable * (gstRate / 100);
-      lineTotal = taxable + tax;
-    }
-
-    subtotal += gross;
-    itemDiscount += disc;
-    taxableTotal += taxable;
-    if (supplyType === 'inter_state') {
-      igstTotal += tax;
-    } else {
-      cgstTotal += tax / 2;
-      sgstTotal += tax / 2;
-    }
-    lineTotalSum += lineTotal;
-  }
-
-  let invDiscount = 0;
-  const dv = Number(discountValue || 0);
-  if (discountType === 'percent' && dv > 0) {
-    invDiscount = lineTotalSum * (Math.min(100, dv) / 100);
-  } else if (discountType === 'flat' && dv > 0) {
-    invDiscount = Math.min(lineTotalSum, dv);
-  }
-
-  const afterDisc = Math.max(0, lineTotalSum - invDiscount);
-  const roundOff = autoRoundOff ? Math.round(afterDisc) - afterDisc : 0;
-  const grandTotal = afterDisc + roundOff;
-
-  return {
-    subtotal,
-    discountTotal: itemDiscount + invDiscount,
-    taxableTotal,
-    cgstTotal,
-    sgstTotal,
-    igstTotal,
-    roundOff,
-    grandTotal,
-  };
-}
+import { computeBillingPreview } from '../utils/billingPreview';
 
 export default function BillingPage() {
   const [searchParams] = useSearchParams();
@@ -129,6 +65,9 @@ export default function BillingPage() {
   const invoiceKeyRef = useRef(null);
   const paymentKeyRef = useRef(null);
   const savedInvoiceRef = useRef(null);
+  const sharing = useWhatsAppOptions();
+  const [confirmShare, setConfirmShare] = useState(false);
+  const [shareInvoiceId, setShareInvoiceId] = useState(null);
   const customerBoxRef = useRef(null);
   const itemsScrollRef = useRef(null);
 
@@ -136,8 +75,6 @@ export default function BillingPage() {
     customer_id: '',
     invoice_date: getTodayDateStr(),
     due_date: getTodayDateStr(),
-    supply_type: 'intra_state',
-    is_tax_inclusive: false,
     auto_round_off: false,
     discount_type: 'none',
     discount_value: '0.00',
@@ -175,8 +112,6 @@ export default function BillingPage() {
           customer_id: d.customer_id ? String(d.customer_id) : '',
           invoice_date: d.invoice_date,
           due_date: d.due_date || '',
-          supply_type: d.supply_type || 'intra_state',
-          is_tax_inclusive: Boolean(d.is_tax_inclusive),
           auto_round_off: Number(d.round_off) !== 0,
           discount_type: d.discount_type || 'none',
           discount_value: String(d.discount_value || '0.00'),
@@ -187,8 +122,6 @@ export default function BillingPage() {
             quantity: String(Math.round(Number(it.quantity || 1))),
             unit_price: String(it.unit_price),
             discount_percent: String(it.discount_percent),
-            gst_rate: String(it.gst_rate),
-            tax_type: it.tax_type || 'taxable',
           })),
         });
       } else {
@@ -212,8 +145,6 @@ export default function BillingPage() {
                     quantity: '1',
                     unit_price: String(first.selling_price),
                     discount_percent: '0.00',
-                    gst_rate: String(first.gst_rate),
-                    tax_type: first.tax_type || 'taxable',
                   },
                 ],
               }
@@ -286,8 +217,6 @@ export default function BillingPage() {
         quantity: '1',
         unit_price: String(v.selling_price),
         discount_percent: '0.00',
-        gst_rate: String(v.gst_rate ?? 0),
-        tax_type: v.tax_type || 'taxable',
       };
       const outcome = mergeOrAddBillingItem(currentItems, incoming, Number(v.current_stock));
       if (!outcome.ok) {
@@ -394,8 +323,6 @@ export default function BillingPage() {
           quantity: '1',
           unit_price: '0.00',
           discount_percent: '0.00',
-          gst_rate: '0',
-          tax_type: 'taxable',
         },
       ],
     }));
@@ -449,8 +376,6 @@ export default function BillingPage() {
       product_id: productId,
       variant_id: bestVar ? String(bestVar.id) : '',
       unit_price: prod ? String(bestVar?.selling_price ?? prod.selling_price) : currentRow.unit_price,
-      gst_rate: prod ? String(prod.gst_rate) : currentRow.gst_rate,
-      tax_type: prod ? prod.tax_type : 'taxable',
     };
     applyMergedSelection(idx, updatedRow, prod, bestVar);
   };
@@ -476,7 +401,16 @@ export default function BillingPage() {
     });
   };
 
-  const handleSubmit = async (targetStatus, shouldPrint = false) => {
+  function afterSave(share) {
+    const saved = savedInvoiceRef.current;
+    if (saved && sharing?.enabled && (share || sharing.auto_popup)) {
+      setShareInvoiceId(saved.id);
+    } else {
+      navigate('/invoices');
+    }
+  }
+
+  const handleSubmit = async (targetStatus, shouldPrint = false, share = false) => {
     if (submitLockRef.current) return;
 
     if (!walkInCustomer && !form.customer_id) {
@@ -541,8 +475,6 @@ export default function BillingPage() {
       customer_id: walkInCustomer || !form.customer_id ? null : Number(form.customer_id),
       invoice_date: form.invoice_date,
       due_date: form.due_date || null,
-      supply_type: form.supply_type,
-      is_tax_inclusive: form.is_tax_inclusive,
       auto_round_off: form.auto_round_off,
       discount_type: form.discount_type,
       discount_value: Number(form.discount_value || 0).toFixed(2),
@@ -554,7 +486,6 @@ export default function BillingPage() {
         quantity: Number(it.quantity),
         unit_price: Number(it.unit_price || 0).toFixed(2),
         discount_percent: Number(it.discount_percent || 0).toFixed(2),
-        gst_rate: Number(it.gst_rate || 0).toFixed(2),
       })),
     };
 
@@ -568,12 +499,13 @@ export default function BillingPage() {
             return;
           }
         }
-        navigate('/invoices');
+        afterSave(share);
         return;
       }
 
       let savedInvoiceId = draftId ? Number(draftId) : null;
       let savedTotal = preview.grandTotal;
+      let savedInvoice;
       let recoveredNotice = '';
 
       if (draftId) {
@@ -587,6 +519,7 @@ export default function BillingPage() {
             alreadyCommittedMessage: 'This invoice has already been finalized.',
           });
           savedTotal = Number(finRes?.data?.total_amount ?? savedTotal);
+          savedInvoice = finRes?.data;
           if (replayed && recoveredMessage) recoveredNotice = recoveredMessage;
           addToast({
             title: recoveredNotice || 'Draft finalized and inventory deducted',
@@ -604,6 +537,7 @@ export default function BillingPage() {
           alreadyCommittedMessage: 'This invoice has already been created.',
         });
         savedInvoiceId = Number(createRes?.data?.id);
+        savedInvoice = createRes?.data;
         savedTotal = Number(createRes?.data?.total_amount ?? savedTotal);
         if (replayed && recoveredMessage) recoveredNotice = recoveredMessage;
         addToast({
@@ -645,6 +579,15 @@ export default function BillingPage() {
         }
       }
 
+      // The payment is recorded after finalization. Refresh the local PDF with the paid balance.
+      if (targetStatus === 'finalized' && savedInvoiceId && (receivedNum > 0 || savedInvoice?.pdf_saved === false)) {
+        try {
+          await refreshInvoicePdf(savedInvoiceId);
+        } catch {
+          addToast({ title: 'Invoice saved', description: 'PDF unavailable. Retry from Invoices without creating a new bill.', variant: 'warning' });
+        }
+      }
+
       if (shouldPrint && savedInvoiceId) {
         const printRes = await printInvoiceDocument(savedInvoiceId);
         if (printRes && printRes.success === false && printRes.error) {
@@ -657,7 +600,7 @@ export default function BillingPage() {
         }
       }
 
-      navigate('/invoices');
+      afterSave(share);
     } catch (err) {
       setSubmitError(normalizeApiError(err).message);
     } finally {
@@ -674,8 +617,7 @@ export default function BillingPage() {
     ? customers.filter(
         (c) =>
           String(c.name || '').toLowerCase().includes(trimmedCustQuery) ||
-          String(c.phone || '').toLowerCase().includes(trimmedCustQuery) ||
-          String(c.gstin || '').toLowerCase().includes(trimmedCustQuery)
+          String(c.phone || '').toLowerCase().includes(trimmedCustQuery)
       )
     : customers;
   const hasExactCustomerMatch =
@@ -683,8 +625,6 @@ export default function BillingPage() {
     customers.some((c) => String(c.name || '').trim().toLowerCase() === trimmedCustQuery);
   const preview = computeBillingPreview(
     form.items,
-    form.supply_type,
-    form.is_tax_inclusive,
     form.discount_type,
     form.discount_value,
     form.auto_round_off
@@ -712,7 +652,7 @@ export default function BillingPage() {
     <div className="space-y-6">
       <PageHeader
         title={draftId ? 'Edit Draft Invoice' : 'Billing / Create Invoice'}
-        description="Create GST-compliant sales invoices with automatic stock deduction on finalization."
+        description="Create sales invoices with automatic stock deduction on finalization."
         actions={
           <>
             <Button
@@ -905,24 +845,6 @@ export default function BillingPage() {
                   value={form.due_date}
                   onChange={(e) => setForm((f) => ({ ...f, due_date: e.target.value }))}
                 />
-                <Select
-                  label="Supply Type"
-                  value={form.supply_type}
-                  onChange={(e) => setForm((f) => ({ ...f, supply_type: e.target.value }))}
-                  options={[
-                    { value: 'intra_state', label: 'Intra-state (CGST + SGST)' },
-                    { value: 'inter_state', label: 'Inter-state (IGST)' },
-                  ]}
-                />
-                <div className="flex items-end pb-2">
-                  <Checkbox
-                    label="Tax Inclusive Prices"
-                    checked={form.is_tax_inclusive}
-                    onChange={(e) =>
-                      setForm((f) => ({ ...f, is_tax_inclusive: e.target.checked }))
-                    }
-                  />
-                </div>
                 <div className="flex items-end pb-2">
                   <Checkbox
                     label="Auto Round-off"
@@ -936,8 +858,7 @@ export default function BillingPage() {
 
               {selectedCustomer && (
                 <div className="rounded-lg bg-[var(--bg-subtle)]/60 px-3 py-2 text-xs text-[var(--text-secondary)]">
-                  <strong>{selectedCustomer.name}</strong> · GSTIN:{' '}
-                  {selectedCustomer.gstin || 'Unregistered'} · State:{' '}
+                  <strong>{selectedCustomer.name}</strong> · State:{' '}
                   {selectedCustomer.state_name || 'N/A'} ·{' '}
                   {selectedCustomer.billing_address || 'No billing address'}
                 </div>
@@ -1024,7 +945,7 @@ export default function BillingPage() {
                           </div>
                           {prod && (
                             <p className="mt-1.5 text-[11px] text-[var(--text-muted)]">
-                              Total Stock: <span className="font-medium text-[var(--text-secondary)]">{formatQuantity(prod.current_stock)} {prod.unit_short_name}</span> · HSN: {prod.hsn_code || '—'}
+                              Total Stock: <span className="font-medium text-[var(--text-secondary)]">{formatQuantity(prod.current_stock)} {prod.unit_short_name}</span>
                             </p>
                           )}
                         </div>
@@ -1056,7 +977,7 @@ export default function BillingPage() {
                         </div>
                       </div>
 
-                      <div className="grid grid-cols-2 gap-3 border-t border-[var(--border-color)]/70 pt-3 sm:grid-cols-4">
+                      <div className="grid grid-cols-3 gap-3 border-t border-[var(--border-color)]/70 pt-3">
                         <Input
                           label="Qty (pcs)"
                           type="number"
@@ -1089,17 +1010,6 @@ export default function BillingPage() {
                           onChange={(e) =>
                             handleFieldChange(idx, 'discount_percent', e.target.value)
                           }
-                        />
-                        <Input
-                          label="GST (%)"
-                          type="number"
-                          min="0"
-                          max="100"
-                          step="0.01"
-                          wrapperClassName="min-w-0"
-                          className="h-10 tabular-nums"
-                          value={item.gst_rate}
-                          onChange={(e) => handleFieldChange(idx, 'gst_rate', e.target.value)}
                         />
                       </div>
                     </div>
@@ -1148,27 +1058,6 @@ export default function BillingPage() {
                   <span className="text-[var(--text-muted)]">Discount</span>
                   <span>-{formatCurrency(preview.discountTotal)}</span>
                 </div>
-                <div className="flex justify-between">
-                  <span className="text-[var(--text-muted)]">Taxable Amount</span>
-                  <span>{formatCurrency(preview.taxableTotal)}</span>
-                </div>
-                {form.supply_type === 'intra_state' ? (
-                  <>
-                    <div className="flex justify-between">
-                      <span className="text-[var(--text-muted)]">CGST</span>
-                      <span>{formatCurrency(preview.cgstTotal)}</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-[var(--text-muted)]">SGST</span>
-                      <span>{formatCurrency(preview.sgstTotal)}</span>
-                    </div>
-                  </>
-                ) : (
-                  <div className="flex justify-between">
-                    <span className="text-[var(--text-muted)]">IGST</span>
-                    <span>{formatCurrency(preview.igstTotal)}</span>
-                  </div>
-                )}
                 <div className="flex justify-between">
                   <span className="text-[var(--text-muted)]">Round Off</span>
                   <span>{formatCurrency(preview.roundOff)}</span>
@@ -1242,6 +1131,17 @@ export default function BillingPage() {
                     <Printer className="h-4 w-4" />
                     Print Bill
                   </Button>
+                  {sharing?.enabled && (
+                    <WhatsAppButton stacked disabled={saving} onClick={() => {
+                      if (savedInvoiceRef.current) {
+                        afterSave(true);
+                      } else if (!form.items.length) {
+                        setSubmitError('Please add at least one product item.');
+                      } else {
+                        setConfirmShare(true);
+                      }
+                    }} />
+                  )}
                   <div className="grid grid-cols-2 gap-2">
                     <Button
                       type="button"
@@ -1291,6 +1191,19 @@ export default function BillingPage() {
         </div>
       </div>
 
+      {shareInvoiceId && (
+        <InvoiceWhatsApp invoiceId={shareInvoiceId} onClose={() => navigate('/invoices')} />
+      )}
+      <ConfirmDialog
+        open={confirmShare}
+        title="Finalize and share this invoice?"
+        message="This saves the sale and deducts stock once. You can check the number and attach the PDF before sending anything in WhatsApp."
+        confirmLabel="Finalize and share"
+        variant="primary"
+        loading={saving}
+        onClose={() => setConfirmShare(false)}
+        onConfirm={() => { setConfirmShare(false); handleSubmit('finalized', false, true); }}
+      />
       <BillingSalesReturnModal
         open={salesReturnOpen}
         onClose={() => setSalesReturnOpen(false)}

@@ -25,7 +25,7 @@ export const NAV_GROUPS = [
   {
     label: 'Catalog & Stock',
     items: [
-      { path: '/products', label: 'Products', icon: Package, description: 'Manage product catalog, pricing, and GST' },
+      { path: '/products', label: 'Products', icon: Package, description: 'Manage product catalog, pricing, and stock' },
       { path: '/categories', label: 'Categories', icon: FolderTree, description: 'Organize products into categories' },
       { path: '/inventory', label: 'Inventory', icon: Boxes, description: 'Stock levels, adjustments, and movements' },
     ],

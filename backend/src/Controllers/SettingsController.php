@@ -226,14 +226,26 @@ final class SettingsController
             'date_format' => 'required|in:DD MMM YYYY,YYYY-MM-DD,DD/MM/YYYY',
             'default_page_size' => 'required|integer|min_value:10|max_value:100',
             'low_stock_alert_enabled' => 'required|boolean',
+            'whatsapp_enabled' => 'nullable|boolean',
+            'whatsapp_auto_popup' => 'nullable|boolean',
+            'whatsapp_country_code' => 'nullable|string|max:3',
+            'whatsapp_template' => 'nullable|string|max:600',
         ]);
 
+        if (isset($data['whatsapp_country_code']) && !preg_match('/^[1-9][0-9]{0,2}$/D', $data['whatsapp_country_code'])) {
+            throw new ValidationException(['whatsapp_country_code' => ['Enter a country code such as 91.']]);
+        }
+        $current = $this->repository->getApplicationPreferences();
         $saved = $this->repository->saveApplicationPreferences([
             'currency_code' => $data['currency_code'],
             'currency_symbol' => $data['currency_symbol'],
             'date_format' => $data['date_format'],
             'default_page_size' => (int) $data['default_page_size'],
             'low_stock_alert_enabled' => (bool) $data['low_stock_alert_enabled'],
+            'whatsapp_enabled' => (bool) ($data['whatsapp_enabled'] ?? $current['whatsapp_enabled']),
+            'whatsapp_auto_popup' => (bool) ($data['whatsapp_auto_popup'] ?? $current['whatsapp_auto_popup']),
+            'whatsapp_country_code' => $data['whatsapp_country_code'] ?? $current['whatsapp_country_code'],
+            'whatsapp_template' => $data['whatsapp_template'] ?? $current['whatsapp_template'],
         ]);
 
         JsonResponse::success('Application preferences saved.', $saved);

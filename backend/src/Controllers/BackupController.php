@@ -76,17 +76,10 @@ final class BackupController
             throw new ValidationException(['backup_file' => ['Backup file upload failed.']]);
         }
 
-        $assetsTmp = null;
-        if (isset($_FILES['assets_file']) && is_array($_FILES['assets_file']) && ($file['error'] ?? UPLOAD_ERR_OK) === UPLOAD_ERR_OK) {
-            if (($_FILES['assets_file']['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_OK && !empty($_FILES['assets_file']['tmp_name'])) {
-                $assetsTmp = (string) $_FILES['assets_file']['tmp_name'];
-            }
-        }
-
         $info = $this->service->inspectUploadedBackup(
             (string) $file['tmp_name'],
             (string) ($file['name'] ?? 'backup.sql'),
-            $assetsTmp
+            $this->assetsUpload()
         );
         JsonResponse::success('Backup validated successfully.', $info);
     }
@@ -112,19 +105,24 @@ final class BackupController
             throw new ValidationException(['backup_file' => ['Backup file upload failed.']]);
         }
 
-        $assetsTmp = null;
-        if (isset($_FILES['assets_file']) && is_array($_FILES['assets_file'])) {
-            if (($_FILES['assets_file']['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_OK && !empty($_FILES['assets_file']['tmp_name'])) {
-                $assetsTmp = (string) $_FILES['assets_file']['tmp_name'];
-            }
-        }
-
         $result = $this->service->restoreUploadedBackup(
             (string) $file['tmp_name'],
             (string) ($file['name'] ?? 'backup.sql'),
-            $assetsTmp
+            $this->assetsUpload()
         );
         JsonResponse::success('Backup restored successfully.', $result);
+    }
+
+    private function assetsUpload(): ?string
+    {
+        $assets = $_FILES['assets_file'] ?? null;
+        if ($assets === null || ($assets['error'] ?? null) === UPLOAD_ERR_NO_FILE) {
+            return null;
+        }
+        if (($assets['error'] ?? null) !== UPLOAD_ERR_OK || empty($assets['tmp_name'])) {
+            throw new ValidationException(['assets_file' => ['The assets ZIP upload failed. Select it again or use a portable backup.']]);
+        }
+        return (string) $assets['tmp_name'];
     }
 
     public function restore(Request $request): void

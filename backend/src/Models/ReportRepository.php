@@ -457,7 +457,7 @@ final class ReportRepository extends BaseRepository
         $salesByTaxType = $this->fetchAll(
             "SELECT
                 ii.tax_type,
-                COALESCE(SUM(ii.taxable_amount), 0.00) AS taxable_amount,
+                COALESCE(SUM(CASE WHEN ii.tax_type = 'non_gst' THEN 0 ELSE ii.taxable_amount END), 0.00) AS taxable_amount,
                 COALESCE(SUM(ii.cgst_amount), 0.00) AS cgst_amount,
                 COALESCE(SUM(ii.sgst_amount), 0.00) AS sgst_amount,
                 COALESCE(SUM(ii.igst_amount), 0.00) AS igst_amount,
@@ -473,7 +473,7 @@ final class ReportRepository extends BaseRepository
 
         $salesTotals = $this->fetchOne(
             "SELECT
-                COALESCE(SUM(taxable_amount), 0.00) AS taxable_amount,
+                COALESCE(SUM(CASE WHEN cgst_amount + sgst_amount + igst_amount > 0 THEN taxable_amount ELSE 0 END), 0.00) AS taxable_amount,
                 COALESCE(SUM(cgst_amount), 0.00) AS cgst_amount,
                 COALESCE(SUM(sgst_amount), 0.00) AS sgst_amount,
                 COALESCE(SUM(igst_amount), 0.00) AS igst_amount,
@@ -486,7 +486,7 @@ final class ReportRepository extends BaseRepository
 
         $salesReturns = $this->fetchOne(
             "SELECT
-                COALESCE(SUM(subtotal), 0.00) AS taxable_amount,
+                COALESCE(SUM(CASE WHEN cgst_amount + sgst_amount + igst_amount > 0 THEN subtotal ELSE 0 END), 0.00) AS taxable_amount,
                 COALESCE(SUM(cgst_amount), 0.00) AS cgst_amount,
                 COALESCE(SUM(sgst_amount), 0.00) AS sgst_amount,
                 COALESCE(SUM(igst_amount), 0.00) AS igst_amount,

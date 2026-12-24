@@ -195,22 +195,15 @@ try {
     ]);
     $cleanup['invoices'][] = (int) $invEdge['id'];
     // Subtotal = 2*99.99 + 0.50 = 200.48. Discount 10% = 20.05.
-    // Verify CGST == SGST and IGST == 0.00 and total_amount matches taxable + cgst + sgst + round_off
-    $calcSum = round(
-        (float) $invEdge['taxable_amount']
-        + (float) $invEdge['cgst_amount']
-        + (float) $invEdge['sgst_amount']
-        + (float) $invEdge['round_off']
-        - (float) $invEdge['discount_amount'],
-        2
-    );
     assertRa(
         $invEdge['subtotal'] === '200.48'
-        && abs((float) $invEdge['cgst_amount'] - (float) $invEdge['sgst_amount']) <= 0.011
+        && $invEdge['discount_amount'] === '20.05'
+        && $invEdge['cgst_amount'] === '0.00'
+        && $invEdge['sgst_amount'] === '0.00'
         && $invEdge['igst_amount'] === '0.00'
-        && abs($calcSum - (float) $invEdge['total_amount']) < 0.001,
-        'Multi-rate edge invoice (99.99 + 0.50, 10% discount, intra-state) balances to the paise',
-        "subtotal={$invEdge['subtotal']}, total={$invEdge['total_amount']}, calc={$calcSum}"
+        && $invEdge['total_amount'] === '180.43',
+        'Mixed product rates do not change the discounted sale price',
+        "subtotal={$invEdge['subtotal']}, total={$invEdge['total_amount']}"
     );
 
     // Partial payments + balance tracking

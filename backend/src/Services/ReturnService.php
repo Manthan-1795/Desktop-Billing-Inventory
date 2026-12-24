@@ -142,7 +142,13 @@ final class ReturnService
                 ];
             }
 
-            $calc = GstCalculator::calculate($calcInputs, (string) $invoice['supply_type'], false);
+            // Only older, taxed sales need their original tax split on a return.
+            $hasTax = array_filter($calcInputs, static fn (array $item): bool =>
+                $item['tax_type'] === 'taxable' && (float) $item['gst_rate'] > 0
+            );
+            $calc = $hasTax
+                ? GstCalculator::calculate($calcInputs, (string) $invoice['supply_type'], false)
+                : SalePricing::calculate($calcInputs);
             $returnNumber = $this->returns->nextReturnNumber('sales');
 
             $refundAmount = isset($data['refund_amount'])

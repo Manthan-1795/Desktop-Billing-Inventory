@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
@@ -21,6 +21,7 @@ import {
   CardHeader,
   CardTitle,
   Checkbox,
+  clearProductImageCache,
   ConfirmDialog,
   ErrorState,
   IconButton,
@@ -61,6 +62,48 @@ import { useSettingsStore } from '../stores/settingsStore';
 import { useUiStore } from '../stores/uiStore';
 import { useToastStore } from '../stores/toastStore';
 import { formatDateTime } from '../utils/formatters';
+
+function hasImageWarnings(report) {
+  return Boolean(report?.missing || report?.unmatched);
+}
+
+function imageSummary(report) {
+  if (!report) return '';
+  return [
+    `${report.products} products`,
+    `${report.images} image files`,
+    `${report.linked} linked products`,
+    report.relinked > 0 && `${report.relinked} links recovered`,
+    `${report.missing} missing files`,
+    `${report.unmatched} unmatched images`,
+  ].filter(Boolean).join(' · ');
+}
+
+function ImageReport({ report, title }) {
+  if (!report) return null;
+  const warning = hasImageWarnings(report);
+  return (
+    <div role="status" className={`rounded-lg border px-4 py-3 text-sm ${warning
+      ? 'border-amber-300 bg-amber-50 text-amber-950 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-200'
+      : 'border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-primary)]'}`}>
+      <div className="flex items-center gap-2 font-semibold">
+        {warning ? <AlertTriangle className="h-4 w-4" /> : <CheckCircle2 className="h-4 w-4" />}
+        {title}
+      </div>
+      <p className="mt-1 text-xs">{imageSummary(report)}</p>
+      {report.missing > 0 && (
+        <p className="mt-1 text-xs">
+          Missing images for product IDs {report.missing_product_ids.join(', ')}
+          {report.missing > report.missing_product_ids.length ? ' and others' : ''}.
+          {' '}Check the matching assets ZIP or upload the originals in Products.
+        </p>
+      )}
+      {report.unmatched > 0 && (
+        <p className="mt-1 text-xs">Unmatched images have no product link. Restore reconnects only verified matches.</p>
+      )}
+    </div>
+  );
+}
 
 export default function SettingsPage() {
   const [tab, setTab] = useState('company');
@@ -142,9 +185,15 @@ export default function SettingsPage() {
     date_format: 'DD/MM/YYYY',
     default_page_size: 15,
     low_stock_alert_enabled: true,
+    whatsapp_enabled: true,
+    whatsapp_auto_popup: false,
+    whatsapp_country_code: '91',
+    whatsapp_template: '',
   });
 
   const [backups, setBackups] = useState([]);
+  const [backupResult, setBackupResult] = useState(null);
+  const inspectionId = useRef(0);
   const [saving, setSaving] = useState(false);
   const [restoreTarget, setRestoreTarget] = useState(null);
   const [deleteTarget, setDeleteTarget] = useState(null);
@@ -305,11 +354,23 @@ export default function SettingsPage() {
     }
   };
 
+  const showBackupResult = (result, title) => {
+    const report = result.image_report;
+    const warning = hasImageWarnings(report);
+    setBackupResult({ report, title });
+    addToast({
+      title: warning ? `${title} with image warnings` : title,
+      description: result.pre_restore_backup
+        ? `Safety backup saved as ${result.pre_restore_backup}`
+        : imageSummary(report),
+      variant: warning ? 'warning' : 'success',
+    });
+  };
+
   const handleCreateBackup = async () => {
     setSaving(true);
     try {
-      await createManualBackup();
-      addToast({ title: 'Database backup created', variant: 'success' });
+      showBackupResult(await createManualBackup(), 'Backup created');
       setBackups(await fetchBackupHistory());
     } catch (err) {
       addToast({ title: 'Backup failed', description: normalizeApiError(err).message, variant: 'error' });
@@ -323,11 +384,8 @@ export default function SettingsPage() {
     setSaving(true);
     try {
       const res = await restoreFromBackup(restoreTarget.id);
-      addToast({
-        title: 'Database restored',
-        description: `Pre-restore safety backup: ${res.pre_restore_backup}`,
-        variant: 'success',
-      });
+      clearProductImageCache();
+      showBackupResult(res, 'Backup restored');
       setRestoreTarget(null);
       setBackups(await fetchBackupHistory());
       window.dispatchEvent(new Event('inventory-updated'));
@@ -340,6 +398,8 @@ export default function SettingsPage() {
   };
 
   const openImportRestoreModal = () => {
+    inspectionId.current++;
+    setInspecting(false);
     setImportFile(null);
     setImportAssetsFile(null);
     setInspectInfo(null);
@@ -349,7 +409,10 @@ export default function SettingsPage() {
   };
 
   const runInspect = async (bFile, aFile) => {
+    const current = ++inspectionId.current;
+    setImportConfirmed(false);
     if (!bFile) {
+      setInspecting(false);
       setInspectInfo(null);
       setInspectError('');
       return;
@@ -357,14 +420,13 @@ export default function SettingsPage() {
     setInspecting(true);
     setInspectInfo(null);
     setInspectError('');
-    setImportConfirmed(false);
     try {
       const info = await inspectUploadedBackup(bFile, aFile);
-      setInspectInfo(info);
+      if (current === inspectionId.current) setInspectInfo(info);
     } catch (err) {
-      setInspectError(normalizeApiError(err).message);
+      if (current === inspectionId.current) setInspectError(normalizeApiError(err).message);
     } finally {
-      setInspecting(false);
+      if (current === inspectionId.current) setInspecting(false);
     }
   };
 
@@ -373,11 +435,8 @@ export default function SettingsPage() {
     setImporting(true);
     try {
       const res = await restoreFromUploadedBackup(importFile, importAssetsFile);
-      addToast({
-        title: 'Backup restored successfully',
-        description: `Verified ${res.verified_tables} tables. Pre-restore backup: ${res.pre_restore_backup}`,
-        variant: 'success',
-      });
+      clearProductImageCache();
+      showBackupResult(res, 'Backup restored');
       setImportOpen(false);
       await loadAll();
       window.dispatchEvent(new Event('inventory-updated'));
@@ -566,7 +625,7 @@ export default function SettingsPage() {
               <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/50 p-4 space-y-3">
                 <div>
                   <h4 className="text-sm font-semibold text-[var(--text-primary)]">Document &amp; Barcode Customization</h4>
-                  <p className="text-xs text-[var(--text-muted)]">Control how your business details appear on Tax Invoices and A4 Barcode Labels.</p>
+                  <p className="text-xs text-[var(--text-muted)]">Control how your business details appear on invoices and A4 Barcode Labels.</p>
                 </div>
                 <div className="grid gap-4 sm:grid-cols-2">
                   <Input
@@ -595,29 +654,24 @@ export default function SettingsPage() {
                     onChange={(e) => setCompany((c) => ({ ...c, show_barcode_footer: e.target.checked }))}
                   />
                   <Checkbox
-                    label="Show Logo on Tax Invoices"
+                    label="Show Logo on Invoices"
                     checked={company.show_invoice_logo !== false}
                     onChange={(e) => setCompany((c) => ({ ...c, show_invoice_logo: e.target.checked }))}
                   />
                   <Checkbox
-                    label="Show Tagline on Tax Invoices"
+                    label="Show Tagline on Invoices"
                     checked={company.show_tagline !== false}
                     onChange={(e) => setCompany((c) => ({ ...c, show_tagline: e.target.checked }))}
                   />
                   <Checkbox
-                    label="Show Address on Tax Invoices"
+                    label="Show Address on Invoices"
                     checked={company.show_business_address !== false}
                     onChange={(e) => setCompany((c) => ({ ...c, show_business_address: e.target.checked }))}
                   />
                   <Checkbox
-                    label="Show Contact Details on Tax Invoices"
+                    label="Show Contact Details on Invoices"
                     checked={company.show_contact_details !== false}
                     onChange={(e) => setCompany((c) => ({ ...c, show_contact_details: e.target.checked }))}
-                  />
-                  <Checkbox
-                    label="Show GSTIN on Tax Invoices"
-                    checked={company.show_gstin !== false}
-                    onChange={(e) => setCompany((c) => ({ ...c, show_gstin: e.target.checked }))}
                   />
                 </div>
               </div>
@@ -654,7 +708,6 @@ export default function SettingsPage() {
                 <Input label="Footer Note" value={invoiceCfg.footer_note || ''} onChange={(e) => setInvoiceCfg((s) => ({ ...s, footer_note: e.target.value }))} />
               </div>
               <Textarea label="Terms & Conditions" rows={3} value={invoiceCfg.terms_and_conditions || ''} onChange={(e) => setInvoiceCfg((s) => ({ ...s, terms_and_conditions: e.target.value }))} />
-              <Checkbox label="Default to Tax-Inclusive Pricing" checked={Boolean(invoiceCfg.default_tax_inclusive)} onChange={(e) => setInvoiceCfg((s) => ({ ...s, default_tax_inclusive: e.target.checked }))} />
               <div className="flex justify-end">
                 <Button type="submit" loading={saving}>Save Invoice Settings</Button>
               </div>
@@ -711,6 +764,36 @@ export default function SettingsPage() {
                 checked={Boolean(appPrefs.low_stock_alert_enabled)}
                 onChange={(e) => setAppPrefs((p) => ({ ...p, low_stock_alert_enabled: e.target.checked }))}
               />
+              <fieldset className="space-y-3 border-t border-[var(--border-color)] pt-4">
+                <h4 className="font-semibold text-[var(--text-primary)]">WhatsApp invoice sharing</h4>
+                <Checkbox
+                  label="Enable Send on WhatsApp"
+                  className="flex w-full"
+                  checked={Boolean(appPrefs.whatsapp_enabled)}
+                  onChange={(e) => setAppPrefs((p) => ({ ...p, whatsapp_enabled: e.target.checked }))}
+                />
+                <Checkbox
+                    label="Open the sharing window after finalizing in Billing / Sales"
+                  className="flex w-full"
+                  disabled={!appPrefs.whatsapp_enabled}
+                  checked={Boolean(appPrefs.whatsapp_auto_popup)}
+                  onChange={(e) => setAppPrefs((p) => ({ ...p, whatsapp_auto_popup: e.target.checked }))}
+                />
+                <Input
+                  label="Default country code (without +)"
+                  wrapperClassName="max-w-xs"
+                  required inputMode="numeric" pattern="[1-9][0-9]{0,2}" maxLength={3}
+                  value={appPrefs.whatsapp_country_code}
+                  onChange={(e) => setAppPrefs((p) => ({ ...p, whatsapp_country_code: e.target.value }))}
+                />
+                <Textarea
+                  label="WhatsApp message template"
+                  hint="Available fields — {customer}, {business}, {invoice}, {date}, {total}, {paid}, {balance}"
+                  required maxLength={600} rows={6}
+                  value={appPrefs.whatsapp_template}
+                  onChange={(e) => setAppPrefs((p) => ({ ...p, whatsapp_template: e.target.value }))}
+                />
+              </fieldset>
               <div className="flex justify-end">
                 <Button type="submit" loading={saving}>Save Preferences</Button>
               </div>
@@ -721,12 +804,13 @@ export default function SettingsPage() {
 
       {tab === 'backup' && (
         <div className="space-y-4">
+          {backupResult && <ImageReport {...backupResult} />}
           <Card>
             <CardHeader>
               <div>
                 <CardTitle>Offline Database Backup &amp; Restore</CardTitle>
                 <CardDescription>
-                  Stored locally in Windows AppData with SHA-256 verification and automatic pre-restore safety backups
+                  Download the portable ZIP to keep images, documents and database records together. SQL alone contains no image files.
                 </CardDescription>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -760,7 +844,9 @@ export default function SettingsPage() {
                   {
                     key: 'status',
                     header: 'Integrity',
-                    render: (r) => <Badge variant={r.status === 'valid' ? 'success' : 'danger'}>{r.status}</Badge>,
+                    render: (r) => hasImageWarnings(r.image_report)
+                      ? <span title={imageSummary(r.image_report)}><Badge variant="warning">Check images</Badge></span>
+                      : <Badge variant={r.status === 'valid' ? 'success' : 'danger'}>{r.status}</Badge>,
                   },
                   {
                     key: 'created_at',
@@ -789,7 +875,7 @@ export default function SettingsPage() {
                           <Archive className="h-3.5 w-3.5 text-blue-600" />
                         </IconButton>
                         <IconButton
-                          label="Download SQL backup"
+                          label="Download SQL only (no images)"
                           size="sm"
                           onClick={() =>
                             downloadBackupFile(r.id).catch((err) =>
@@ -844,7 +930,7 @@ export default function SettingsPage() {
         loading={saving}
         variant="danger"
         title="Restore Database Backup?"
-        message={`WARNING: Restoring "${restoreTarget?.filename}" will replace ALL current database tables and records. An automatic pre-restore backup will be created first.`}
+        message={`Restoring "${restoreTarget?.filename}" replaces all current records. A safety backup will be created first. ${imageSummary(restoreTarget?.image_report)}`}
         confirmLabel="Yes, Restore Database"
       />
 
@@ -904,12 +990,8 @@ export default function SettingsPage() {
                 onChange={(e) => {
                   const file = e.target.files?.[0] || null;
                   setImportFile(file);
-                  const nextAssets =
-                    file && file.name.toLowerCase().endsWith('.sql') ? importAssetsFile : null;
-                  if (file && !file.name.toLowerCase().endsWith('.sql')) {
-                    setImportAssetsFile(null);
-                  }
-                  runInspect(file, nextAssets);
+                  setImportAssetsFile(null);
+                  runInspect(file, null);
                 }}
                 className="block w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs text-[var(--text-primary)] file:mr-3 file:rounded-md file:border-0 file:bg-[var(--accent-soft)] file:px-2.5 file:py-1 file:text-xs file:font-medium file:text-[var(--accent-text)]"
               />
@@ -926,6 +1008,7 @@ export default function SettingsPage() {
                 <input
                   type="file"
                   accept=".zip"
+                  key={importFile.name + importFile.lastModified}
                   disabled={importing}
                   onChange={(e) => {
                     const aFile = e.target.files?.[0] || null;
@@ -962,7 +1045,7 @@ export default function SettingsPage() {
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-700 dark:text-emerald-400">
                   <CheckCircle2 className="h-4 w-4" />
-                  Backup Integrity &amp; Schema Verified
+                  Database checksum and schema verified
                 </span>
                 <Badge variant={inspectInfo.authenticity === 'same_machine' ? 'success' : 'info'}>
                   {inspectInfo.authenticity === 'same_machine'
@@ -999,6 +1082,10 @@ export default function SettingsPage() {
                 </div>
               </div>
 
+              <ImageReport report={inspectInfo.image_report} title="Product images in this backup" />
+              {inspectInfo.format === 'sql' && !importAssetsFile && (
+                <p className="font-medium">SQL alone contains no images. Add the matching .sql.assets.zip file to restore photos.</p>
+              )}
               <div className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2.5 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
                 <p className="font-semibold">Warning: Current application data will be replaced</p>
                 <p className="mt-0.5">

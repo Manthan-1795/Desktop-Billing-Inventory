@@ -40,17 +40,29 @@ final class InvoiceService
 
     public function list(array $filters): array
     {
-        return $this->invoices->paginate($filters);
+        $page = $this->invoices->paginate($filters);
+        // Older drafts may still store tax. Preview their current sale price without writing on read.
+        foreach ($page['items'] as &$row) {
+            if ($row['status'] === 'draft' && (float) $row['gst_amount'] > 0) {
+                $draft = $this->invoices->findWithItems((int) $row['id']);
+                if ($draft !== null) {
+                    $row = array_replace($row, array_intersect_key($draft, $row));
+                    $row['net_total_amount'] = $draft['total_amount'];
+                }
+            }
+        }
+        unset($row);
+        return $page;
     }
 
     public function getDetail(int $id): array
     {
-        $invoice = $this->invoices->findById($id);
+        $invoice = $this->invoices->findWithItems($id);
         if ($invoice === null) {
             throw new NotFoundException('Invoice not found.');
         }
 
-        $items = $this->invoices->getItems($id);
+        $items = $invoice['items'];
         $salesReturns = $this->invoices->getSalesReturns($id);
 
         $soldQty = 0.0;
@@ -85,8 +97,6 @@ final class InvoiceService
         [$customerId, $custName, $custGstin, $custStateCode] = $this->resolveCustomer($data['customer_id'] ?? null);
 
         $status = $data['status'] ?? 'finalized';
-        $supplyType = $this->resolveSupplyType($data['supply_type'] ?? null, $custStateCode);
-        $isTaxInclusive = (bool) ($data['is_tax_inclusive'] ?? false);
         $autoRoundOff = (bool) ($data['auto_round_off'] ?? false);
         $discountType = $data['discount_type'] ?? 'none';
         $discountValue = number_format((float) ($data['discount_value'] ?? 0), 2, '.', '');
@@ -99,8 +109,6 @@ final class InvoiceService
 
         [$preparedItems, $calc] = $this->prepareAndCalculateItems(
             $data['items'],
-            $supplyType,
-            $isTaxInclusive,
             $autoRoundOff,
             $discountType,
             $discountValue
@@ -113,8 +121,6 @@ final class InvoiceService
             $custGstin,
             $custStateCode,
             $status,
-            $supplyType,
-            $isTaxInclusive,
             $discountType,
             $discountValue,
             $preparedItems,
@@ -129,8 +135,6 @@ final class InvoiceService
                 'invoice_number' => $invoiceNumber,
                 'invoice_date' => $data['invoice_date'],
                 'due_date' => $data['due_date'] ?? null,
-                'supply_type' => $supplyType,
-                'is_tax_inclusive' => $isTaxInclusive,
                 'customer_name_snapshot' => $custName,
                 'customer_gstin_snapshot' => $custGstin,
                 'customer_state_code_snapshot' => $custStateCode,
@@ -176,8 +180,6 @@ final class InvoiceService
     {
         [$customerId, $custName, $custGstin, $custStateCode] = $this->resolveCustomer($data['customer_id'] ?? null);
 
-        $supplyType = $this->resolveSupplyType($data['supply_type'] ?? null, $custStateCode);
-        $isTaxInclusive = (bool) ($data['is_tax_inclusive'] ?? false);
         $autoRoundOff = (bool) ($data['auto_round_off'] ?? false);
         $discountType = $data['discount_type'] ?? 'none';
         $discountValue = number_format((float) ($data['discount_value'] ?? 0), 2, '.', '');
@@ -190,8 +192,6 @@ final class InvoiceService
 
         [$preparedItems, $calc] = $this->prepareAndCalculateItems(
             $data['items'],
-            $supplyType,
-            $isTaxInclusive,
             $autoRoundOff,
             $discountType,
             $discountValue
@@ -204,8 +204,6 @@ final class InvoiceService
             $custGstin,
             $custStateCode,
             $data,
-            $supplyType,
-            $isTaxInclusive,
             $discountType,
             $discountValue,
             $preparedItems,
@@ -223,8 +221,6 @@ final class InvoiceService
                 'customer_id' => $customerId,
                 'invoice_date' => $data['invoice_date'],
                 'due_date' => $data['due_date'] ?? null,
-                'supply_type' => $supplyType,
-                'is_tax_inclusive' => $isTaxInclusive,
                 'customer_name_snapshot' => $custName,
                 'customer_gstin_snapshot' => $custGstin,
                 'customer_state_code_snapshot' => $custStateCode,
@@ -267,6 +263,20 @@ final class InvoiceService
             $items = $this->invoices->getItems($id);
             if ($items === []) {
                 throw new ValidationException(['items' => ['Invoice must have at least one item to finalize.']]);
+            }
+
+            // Direct finalization from Invoices can bypass the draft editor.
+            // Keep the saved line identities, variant snapshots and negotiated prices.
+            $hasTax = (float) $existing['cgst_amount'] + (float) $existing['sgst_amount'] + (float) $existing['igst_amount'] > 0;
+            if ($hasTax || $existing['is_tax_inclusive'] || array_filter($items, static fn (array $line): bool =>
+                $line['tax_type'] !== 'non_gst' || (float) $line['gst_rate'] !== 0.0 || $line['is_tax_inclusive']
+            )) {
+                $draft = SalePricing::draft($existing, $items);
+                $this->invoices->updateHeader($id, $draft);
+                $items = $draft['items'];
+                foreach ($items as $line) {
+                    $this->invoices->updateDraftLinePrice($id, $line);
+                }
             }
 
             $invoiceNumber = $this->invoices->nextInvoiceNumber();
@@ -388,8 +398,6 @@ final class InvoiceService
      */
     private function prepareAndCalculateItems(
         array $rawItems,
-        string $supplyType,
-        bool $invoiceTaxInclusive,
         bool $autoRoundOff,
         string $discountType,
         string $discountValue
@@ -399,7 +407,6 @@ final class InvoiceService
         }
 
         $calcInputs = [];
-        $snapshots = [];
 
         foreach ($rawItems as $index => $rawItem) {
             if (!is_array($rawItem)) {
@@ -412,8 +419,6 @@ final class InvoiceService
                 'quantity' => 'required|integer|positive|max_value:1000000',
                 'unit_price' => 'required|decimal:2|min_value:0|max_value:99999999.99',
                 'discount_percent' => 'nullable|decimal:2|min_value:0|max_value:100',
-                'gst_rate' => 'nullable|decimal:2|min_value:0|max_value:100',
-                'is_tax_inclusive' => 'nullable|boolean',
             ]);
 
             $product = $this->products->findById((int) $v['product_id']);
@@ -436,21 +441,10 @@ final class InvoiceService
                 $variant = $existingVars[0] ?? null;
             }
 
-            $gstRate = array_key_exists('gst_rate', $v) ? $v['gst_rate'] : $product['gst_rate'];
-            $isInclusive = array_key_exists('is_tax_inclusive', $v)
-                ? (bool) $v['is_tax_inclusive']
-                : $invoiceTaxInclusive;
-
             $calcInputs[] = [
                 'quantity' => $v['quantity'],
                 'unit_price' => $v['unit_price'],
                 'discount_percent' => $v['discount_percent'] ?? '0.00',
-                'gst_rate' => $gstRate,
-                'tax_type' => $product['tax_type'],
-                'is_tax_inclusive' => $isInclusive,
-            ];
-
-            $snapshots[] = [
                 'product_id' => (int) $product['id'],
                 'variant_id' => $variant !== null ? (int) $variant['id'] : null,
                 'product_name' => (string) $product['name'],
@@ -459,18 +453,11 @@ final class InvoiceService
                 'colour_snapshot' => $variant['colour'] ?? null,
                 'hsn_code' => $product['hsn_code'],
                 'unit_short_name' => (string) $product['unit_short_name'],
-                'tax_type' => (string) $product['tax_type'],
-                'is_tax_inclusive' => $isInclusive,
             ];
         }
 
-        $calc = GstCalculator::calculate($calcInputs, $supplyType, $autoRoundOff, $discountType, $discountValue);
-        $merged = [];
-        foreach ($calc['items'] as $idx => $calcItem) {
-            $merged[] = array_merge($snapshots[$idx], $calcItem);
-        }
-
-        return [$merged, $calc];
+        $calc = SalePricing::calculate($calcInputs, $autoRoundOff, $discountType, $discountValue);
+        return [$calc['items'], $calc];
     }
 
     private function deductInventoryForItems(int $invoiceId, string $invoiceNumber, array $items): void
@@ -538,22 +525,6 @@ final class InvoiceService
                 'notes' => "Stock deducted ({$lockedVariant['size']} / {$lockedVariant['colour']}) on invoice {$invoiceNumber}",
             ]);
         }
-    }
-
-    private function resolveSupplyType(?string $requested, ?string $customerStateCode): string
-    {
-        if ($requested === 'intra_state' || $requested === 'inter_state') {
-            return $requested;
-        }
-
-        $company = $this->invoices->getCompanySettings();
-        $companyStateCode = isset($company['state_code']) ? trim((string) $company['state_code']) : '';
-
-        if ($companyStateCode !== '' && $customerStateCode !== null && trim($customerStateCode) !== '') {
-            return $companyStateCode === trim($customerStateCode) ? 'intra_state' : 'inter_state';
-        }
-
-        return 'intra_state';
     }
 
     private function buildBusinessProfileSnapshot(): string

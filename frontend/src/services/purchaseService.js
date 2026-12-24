@@ -23,7 +23,7 @@ export async function updatePurchaseDraft(id, payload) {
 
 export async function receivePurchase(id, idempotencyKey = null) {
   const headers = idempotencyKey ? { 'X-Idempotency-Key': idempotencyKey } : undefined;
-  const res = await apiClient.patch(`/v1/purchases/${id}/receive`, null, { headers });
+  const res = await apiClient.patch(`/v1/purchases/${id}/receive`, {}, { headers });
   return res.data;
 }
 
