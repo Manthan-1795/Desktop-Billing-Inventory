@@ -56,9 +56,9 @@ final class PurchaseController
         JsonResponse::success('Purchase retrieved.', $purchase);
     }
 
-    public function store(Request $request): void
+    private function purchaseData(Request $request): array
     {
-        $data = Validator::validate($request->all(), [
+        return Validator::validate($request->all(), [
             'supplier_id' => 'required|integer|min_value:1',
             'supplier_invoice_number' => 'nullable|string|max:60',
             'purchase_date' => 'required|date|not_future',
@@ -69,8 +69,13 @@ final class PurchaseController
             'status' => 'nullable|in:draft,received',
             'notes' => 'nullable|string|max:1000',
             'items' => 'required|array',
+            'payment' => 'nullable|array',
         ]);
+    }
 
+    public function store(Request $request): void
+    {
+        $data = $this->purchaseData($request);
         $created = $this->service->create($data);
         JsonResponse::success('Purchase created successfully.', $created, 201);
     }
@@ -78,18 +83,7 @@ final class PurchaseController
     public function update(Request $request): void
     {
         $id = (int) $request->param('id');
-        $data = Validator::validate($request->all(), [
-            'supplier_id' => 'required|integer|min_value:1',
-            'supplier_invoice_number' => 'nullable|string|max:60',
-            'purchase_date' => 'required|date|not_future',
-            'due_date' => 'nullable|date',
-            'supply_type' => 'nullable|in:intra_state,inter_state',
-            'is_tax_inclusive' => 'nullable|boolean',
-            'auto_round_off' => 'nullable|boolean',
-            'notes' => 'nullable|string|max:1000',
-            'items' => 'required|array',
-        ]);
-
+        $data = $this->purchaseData($request);
         $updated = $this->service->updateDraft($id, $data);
         JsonResponse::success('Draft purchase updated successfully.', $updated);
     }
@@ -97,7 +91,10 @@ final class PurchaseController
     public function receive(Request $request): void
     {
         $id = (int) $request->param('id');
-        $received = $this->service->receiveDraft($id);
+        // The list action sends an empty body. The editor submits its final changes
+        // and optional payment together so a failed receipt also preserves the draft.
+        $changes = $request->all() === [] ? [] : $this->purchaseData($request);
+        $received = $this->service->receiveDraft($id, $changes);
         JsonResponse::success('Purchase received into inventory.', $received);
     }
 

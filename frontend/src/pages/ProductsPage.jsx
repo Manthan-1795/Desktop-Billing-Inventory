@@ -25,6 +25,7 @@ import {
   Table,
   Textarea,
 } from '../components/ui';
+import { VariantColour, VariantQuantity, VariantSizeSection } from '../components/VariantSizeSection';
 import {
   CLOTHING_COLOURS,
   CLOTHING_SIZES,
@@ -99,7 +100,10 @@ function getStockBadge(row) {
   return <Badge variant="success">In stock</Badge>;
 }
 
-export default function ProductsPage() {
+export default function ProductsPage({ onPurchaseCreated, onPurchaseCancel }) {
+  const forPurchase = Boolean(onPurchaseCreated);
+  const openedFromPurchase = useRef(false);
+  const openingDefault = forPurchase ? '0' : '1';
   const [products, setProducts] = useState([]);
   const [pagination, setPagination] = useState({ page: 1, total_pages: 1, total: 0 });
   const [inventoryOverview, setInventoryOverview] = useState({
@@ -201,10 +205,13 @@ export default function ProductsPage() {
       const apparelOnly = cats.filter((c) => String(c.name).toLowerCase() === 'apparel');
       setCategories(apparelOnly.length > 0 ? apparelOnly : cats);
       setUnits(unitList);
-    } catch {
-      // Handled when products fail
+      if (forPurchase && (!cats.length || !unitList.length)) {
+        setError('Add a product category and unit before creating a product.');
+      }
+    } catch (err) {
+      if (forPurchase) setError(normalizeApiError(err).message);
     }
-  }, []);
+  }, [forPurchase]);
 
   const loadProducts = useCallback(async () => {
     setLoading(true);
@@ -236,14 +243,15 @@ export default function ProductsPage() {
   }, [loadMeta]);
 
   useEffect(() => {
-    loadProducts();
-  }, [loadProducts]);
+    if (!forPurchase) loadProducts();
+  }, [loadProducts, forPurchase]);
 
   useEffect(() => {
+    if (forPurchase) return;
     const onInventoryUpdated = () => loadProducts();
     window.addEventListener('inventory-updated', onInventoryUpdated);
     return () => window.removeEventListener('inventory-updated', onInventoryUpdated);
-  }, [loadProducts]);
+  }, [loadProducts, forPurchase]);
 
   const resetImageState = () => {
     setImageFile(null);
@@ -267,7 +275,7 @@ export default function ProductsPage() {
     const initQtyMap = {};
     for (const sz of initSizes) {
       for (const col of initColours) {
-        initQtyMap[`${sz}||${col}`] = '1';
+        initQtyMap[`${sz}||${col}`] = openingDefault;
       }
     }
     setSelectedSizes(initSizes);
@@ -298,7 +306,7 @@ export default function ProductsPage() {
       tax_type: 'taxable',
       is_tax_inclusive: false,
       min_stock_level: '',
-      opening_stock: '',
+      opening_stock: openingDefault,
       is_active: true,
     });
     setFormOpen(true);
@@ -310,6 +318,19 @@ export default function ProductsPage() {
     } catch {
       // Optional auto-SKU fallback
     }
+  };
+
+  useEffect(() => {
+    if (!forPurchase || openedFromPurchase.current || !units.length || !categories.length) return;
+    openedFromPurchase.current = true;
+    openCreateModal();
+  }, [forPurchase, categories, units]);
+
+  const closeProductForm = () => {
+    if (isSubmitting || variantPriceEditorOpen) return;
+    resetImageState();
+    setFormOpen(false);
+    if (forPurchase) onPurchaseCancel();
   };
 
   const openEditModal = async (product) => {
@@ -467,6 +488,8 @@ export default function ProductsPage() {
     }
   };
 
+  const newVariantDefault = editingProduct ? '0' : openingDefault;
+
   const toggleSize = (sz) => {
     if (selectedSizes.includes(sz)) {
       const hasEditedNew = selectedColours.some((col) => {
@@ -477,7 +500,7 @@ export default function ProductsPage() {
         const hasCustom =
           (vp.cost_price !== undefined && String(vp.cost_price).trim() !== '') ||
           (vp.selling_price !== undefined && String(vp.selling_price).trim() !== '');
-        return (q !== '' && q !== '1') || hasCustom;
+        return (q !== '' && q !== newVariantDefault) || hasCustom;
       });
       if (hasEditedNew && !window.confirm(`Remove Size ${sz} and discard its entered quantities/prices?`)) {
         return;
@@ -499,7 +522,7 @@ export default function ProductsPage() {
       for (const col of selectedColours) {
         const key = `${sz}||${col}`;
         if (!existingVariantMap[key] && next[key] === undefined) {
-          next[key] = '1';
+          next[key] = newVariantDefault;
         }
       }
       return next;
@@ -516,7 +539,7 @@ export default function ProductsPage() {
         const hasCustom =
           (vp.cost_price !== undefined && String(vp.cost_price).trim() !== '') ||
           (vp.selling_price !== undefined && String(vp.selling_price).trim() !== '');
-        return (q !== '' && q !== '1') || hasCustom;
+        return (q !== '' && q !== newVariantDefault) || hasCustom;
       });
       if (hasEditedNew && !window.confirm(`Remove colour ${col} and discard its entered quantities/prices?`)) {
         return;
@@ -538,7 +561,7 @@ export default function ProductsPage() {
       for (const sz of selectedSizes) {
         const key = `${sz}||${col}`;
         if (!existingVariantMap[key] && next[key] === undefined) {
-          next[key] = '1';
+          next[key] = newVariantDefault;
         }
       }
       return next;
@@ -669,10 +692,10 @@ export default function ProductsPage() {
   const productsNavigate = useNavigate();
   useEffect(() => {
     const viewId = productsLocation.state?.viewProductId;
-    if (!viewId) return;
+    if (forPurchase || !viewId) return;
     productsNavigate(productsLocation.pathname, { replace: true, state: {} });
     openDetailModal(viewId);
-  }, [productsLocation.state, productsLocation.pathname, productsNavigate, openDetailModal]);
+  }, [forPurchase, productsLocation.state, productsLocation.pathname, productsNavigate, openDetailModal]);
 
   const onSubmit = async (values) => {
     setFormError('');
@@ -691,7 +714,9 @@ export default function ProductsPage() {
     };
 
     if (!editingProduct) {
-      payload.opening_stock = Math.round(Number(values.opening_stock || 0));
+      const standaloneStock = !forPurchase && !selectedSizes.length && !selectedColours.length;
+      payload.opening_stock = standaloneStock ? Math.round(Number(values.opening_stock || 0)) : 0;
+      if (forPurchase) payload.is_active = true;
     } else {
       delete payload.opening_stock;
     }
@@ -717,7 +742,7 @@ export default function ProductsPage() {
       for (const size of orderedSelectedSizes) {
         for (const colour of selectedColours) {
           const key = `${size}||${colour}`;
-          const rawQty = Number(variantQtyMap[key] || 0);
+          const rawQty = forPurchase ? 0 : Number(variantQtyMap[key] || 0);
           if (!Number.isInteger(rawQty) || rawQty < 0) {
             setFormError(`Invalid quantity for Size ${size} / ${colour}. Must be a whole number (0 or greater).`);
             return;
@@ -773,6 +798,7 @@ export default function ProductsPage() {
     productSubmitLockRef.current = true;
     try {
       let savedId;
+      let createdProduct;
       if (editingProduct) {
         const res = await updateProduct(editingProduct.id, payload);
         savedId = res?.data?.id || editingProduct.id;
@@ -783,12 +809,14 @@ export default function ProductsPage() {
           fn: (key) => createProduct(payload, key),
           alreadyCommittedMessage: 'This product has already been created.',
         });
-        savedId = res?.data?.id;
+        createdProduct = res?.data;
+        savedId = createdProduct?.id;
       }
 
       if (savedId && imageFile) {
         try {
-          await uploadProductImage(savedId, imageFile);
+          const uploaded = await uploadProductImage(savedId, imageFile);
+          if (createdProduct) createdProduct.image_path = uploaded?.data?.image_path;
           invalidateProductImageCache(savedId);
         } catch (imgErr) {
           addToast({
@@ -798,7 +826,8 @@ export default function ProductsPage() {
           });
           setFormOpen(false);
           resetImageState();
-          loadProducts();
+          if (forPurchase) onPurchaseCreated(createdProduct);
+          else loadProducts();
           return;
         }
       } else if (savedId && editingProduct && removeExistingImage && editingProduct.image_path) {
@@ -809,7 +838,8 @@ export default function ProductsPage() {
       addToast({ title: editingProduct ? 'Product updated' : 'Product created', variant: 'success' });
       setFormOpen(false);
       resetImageState();
-      loadProducts();
+      if (forPurchase) onPurchaseCreated(createdProduct);
+      else loadProducts();
       window.dispatchEvent(new Event('inventory-updated'));
     } catch (err) {
       setFormError(normalizeApiError(err).message);
@@ -870,8 +900,18 @@ export default function ProductsPage() {
     }
   };
 
+  if (forPurchase && !formOpen) {
+    return (
+      <Modal open title="Add Product" onClose={onPurchaseCancel} size="sm"
+        footer={<Button variant="outline" onClick={onPurchaseCancel}>Back to purchase</Button>}>
+        {error ? <p role="alert">{error}</p> : <LoadingSpinner label="Loading product form..." />}
+      </Modal>
+    );
+  }
+
   return (
     <div className="space-y-6">
+      {!forPurchase && <>
       <PageHeader
         title="Products"
         description="Manage product catalog, pricing, purchase taxes, and stock thresholds."
@@ -1237,25 +1277,33 @@ export default function ProductsPage() {
           />
         </div>
       )}
+      </>}
 
       {/* Create / Edit Product Modal */}
       <Modal
         open={formOpen}
-        onClose={() => setFormOpen(false)}
+        onClose={closeProductForm}
         title={editingProduct ? 'Edit Product' : 'Add Product'}
         size="xl"
         footer={
           <>
-            <Button variant="outline" size="sm" onClick={() => setFormOpen(false)}>
+            <Button variant="outline" size="sm" onClick={closeProductForm} disabled={isSubmitting}>
               Cancel
             </Button>
             <Button type="submit" form="product-form" size="sm" loading={isSubmitting}>
-              {editingProduct ? 'Save Changes' : 'Create Product'}
+              {editingProduct ? 'Save Changes' : forPurchase ? 'Create & return to purchase' : 'Create Product'}
             </Button>
           </>
         }
       >
         <form id="product-form" onSubmit={handleSubmit(onSubmit)} className="space-y-4">
+          {!editingProduct && (
+            <p className="rounded-md bg-blue-50 px-3 py-2 text-xs text-blue-800 dark:bg-blue-950/40 dark:text-blue-200">
+              {forPurchase
+                ? 'This product will stay in your catalogue at zero stock, even if you cancel the purchase. Enter quantities on the purchase and receive it to add stock.'
+                : 'Opening stock starts at 1 piece per selected size and colour. Enter only stock you already own. Record new deliveries in Purchases.'}
+            </p>
+          )}
           {formError && (
             <p className="rounded-md bg-rose-50 px-3 py-2 text-xs text-rose-600 dark:bg-rose-950/40 dark:text-rose-400">
               {formError}
@@ -1471,7 +1519,7 @@ export default function ProductsPage() {
                     <p className="text-xs font-medium text-[var(--text-secondary)]">
                       {editingProduct
                         ? 'Variant Stock Matrix (existing stock is read-only; new combinations accept opening stock)'
-                        : 'Opening Stock Matrix'}
+                        : forPurchase ? 'Variants for this purchase' : 'Opening Stock Matrix'}
                     </p>
                     <p className="text-[11px] text-[var(--text-muted)]">
                       {varyPriceByVariant
@@ -1537,104 +1585,72 @@ export default function ProductsPage() {
                   {orderedSelectedSizes.map((sz) => {
                     const sizeJumpSell = priceJumpEnabled ? priceJumpBySize.get(sz) : null;
                     return (
-                      <div
+                      <VariantSizeSection
                         key={sz}
-                        className="overflow-hidden rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)]"
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-color)] bg-[var(--bg-subtle)]/50 px-3 py-1.5">
-                          <span className="text-xs font-semibold text-[var(--text-primary)]">
-                            Size {sz}
+                        size={sz}
+                        count={selectedColours.length}
+                        quantityHeading={editingProduct || forPurchase ? 'Stock' : 'Opening Stock'}
+                        priceHeading={varyPriceByVariant || priceJumpEnabled ? 'Selling Price' : null}
+                        badge={sizeJumpSell != null && (
+                          <span className="rounded bg-blue-50 px-1.5 py-0.5 font-medium text-blue-700 dark:bg-blue-950/50 dark:text-blue-300">
+                            Price Jump: {formatCurrency(sizeJumpSell)}
                           </span>
-                          <div className="flex items-center gap-2 text-[11px] text-[var(--text-muted)]">
-                            {sizeJumpSell !== null && sizeJumpSell !== undefined && (
-                              <span className="rounded bg-blue-50 px-1.5 py-0.5 font-medium text-blue-700 dark:bg-blue-950/50 dark:text-blue-300">
-                                Price Jump: {formatCurrency(sizeJumpSell)}
-                              </span>
-                            )}
-                            <span>{selectedColours.length} {selectedColours.length === 1 ? 'colour' : 'colours'}</span>
-                          </div>
-                        </div>
-                        <table className="w-full border-collapse text-xs">
-                          <thead>
-                            <tr className="border-b border-[var(--border-color)] bg-[var(--bg-subtle)]/20 text-[11px] text-[var(--text-muted)]">
-                              <th className="px-3 py-1 text-left font-medium">Colour</th>
-                              {(varyPriceByVariant || priceJumpEnabled) && (
-                                <th className="px-3 py-1 text-right font-medium">Selling Price</th>
-                              )}
-                              <th className="px-3 py-1 text-right font-medium">
-                                {editingProduct ? 'Stock' : 'Opening Stock'}
-                              </th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-[var(--border-color)]/70">
-                            {selectedColours.map((col) => {
-                              const key = `${sz}||${col}`;
-                              const isExisting = Boolean(editingProduct && existingVariantMap[key]);
-                              const vp = variantPriceMap[key] || {};
-                              const hasCustom =
-                                varyPriceByVariant &&
-                                ((vp.cost_price !== undefined && String(vp.cost_price).trim() !== '') ||
-                                  (vp.selling_price !== undefined && String(vp.selling_price).trim() !== ''));
-                              const effectiveSell =
-                                vp.is_selling_price_overridden && vp.selling_price !== undefined && String(vp.selling_price).trim() !== ''
+                        )}
+                      >
+                        {selectedColours.map((col) => {
+                          const key = `${sz}||${col}`;
+                          const isExisting = Boolean(editingProduct && existingVariantMap[key]);
+                          const vp = variantPriceMap[key] || {};
+                          const hasCustom =
+                            varyPriceByVariant &&
+                            ((vp.cost_price !== undefined && String(vp.cost_price).trim() !== '') ||
+                              (vp.selling_price !== undefined && String(vp.selling_price).trim() !== ''));
+                          const effectiveSell =
+                            vp.is_selling_price_overridden && vp.selling_price !== undefined && String(vp.selling_price).trim() !== ''
+                              ? vp.selling_price
+                              : priceJumpEnabled && sizeJumpSell !== undefined
+                                ? sizeJumpSell
+                                : hasCustom && vp.selling_price
                                   ? vp.selling_price
-                                  : priceJumpEnabled && sizeJumpSell !== undefined
-                                    ? sizeJumpSell
-                                    : hasCustom && vp.selling_price
-                                      ? vp.selling_price
-                                      : null;
+                                  : null;
 
-                              return (
-                                <tr key={key} className="hover:bg-[var(--bg-hover)]/30">
-                                  <td className="px-3 py-1.5">
-                                    <span className="inline-flex items-center gap-2 font-medium text-[var(--text-primary)]">
-                                      <span
-                                        className="h-2.5 w-2.5 rounded-full border border-slate-400/50"
-                                        style={{ backgroundColor: getColourHex(col) }}
-                                      />
-                                      {col}
-                                    </span>
-                                  </td>
-                                  {(varyPriceByVariant || priceJumpEnabled) && (
-                                    <td className="px-3 py-1.5 text-right">
-                                      <button
-                                        type="button"
-                                        onClick={() => setVariantPriceEditorOpen(true)}
-                                        className={`text-[11px] hover:underline ${
-                                          hasCustom
-                                            ? 'font-semibold text-blue-600 dark:text-blue-400'
-                                            : priceJumpEnabled
-                                              ? 'font-medium text-emerald-700 dark:text-emerald-400'
-                                              : 'text-[var(--text-muted)]'
-                                        }`}
-                                      >
-                                        {effectiveSell !== null
-                                          ? `${formatCurrency(effectiveSell)}${hasCustom ? ' (Custom)' : priceJumpEnabled ? ' (Jump)' : ''}`
-                                          : 'Common'}
-                                      </button>
-                                    </td>
-                                  )}
-                                  <td className="px-3 py-1.5 text-right">
-                                    <input
-                                      type="number"
-                                      min="0"
-                                      step="1"
-                                      disabled={isExisting}
-                                      title="Quantity"
-                                      placeholder="1"
-                                      value={variantQtyMap[key] ?? ''}
-                                      onChange={(e) =>
-                                        setVariantQtyMap((prev) => ({ ...prev, [key]: e.target.value }))
-                                      }
-                                      className="h-8 w-24 rounded border border-[var(--border-color)] bg-[var(--bg-surface)] px-2 text-right text-xs font-medium tabular-nums focus:border-blue-500 focus:outline-none disabled:bg-[var(--bg-subtle)] disabled:text-[var(--text-muted)]"
-                                    />
-                                  </td>
-                                </tr>
-                              );
-                            })}
-                          </tbody>
-                        </table>
-                      </div>
+                          return (
+                            <tr key={key} className="hover:bg-[var(--bg-hover)]/30">
+                              <VariantColour colour={col} />
+                              {(varyPriceByVariant || priceJumpEnabled) && (
+                                <td className="px-3 py-1.5 text-right">
+                                  <button
+                                    type="button"
+                                    onClick={() => setVariantPriceEditorOpen(true)}
+                                    className={`text-[11px] hover:underline ${
+                                      hasCustom
+                                        ? 'font-semibold text-blue-600 dark:text-blue-400'
+                                        : priceJumpEnabled
+                                          ? 'font-medium text-emerald-700 dark:text-emerald-400'
+                                          : 'text-[var(--text-muted)]'
+                                    }`}
+                                  >
+                                    {effectiveSell !== null
+                                      ? `${formatCurrency(effectiveSell)}${hasCustom ? ' (Custom)' : priceJumpEnabled ? ' (Jump)' : ''}`
+                                      : 'Common'}
+                                  </button>
+                                </td>
+                              )}
+                              <VariantQuantity
+                                size={sz}
+                                colour={col}
+                                disabled={isExisting || forPurchase}
+                                title={forPurchase ? 'Enter quantity on the purchase' : 'Quantity'}
+                                value={variantQtyMap[key] ?? ''}
+                                onChange={(e) => {
+                                  const value = e.target.value;
+                                  setVariantQtyMap((prev) => ({ ...prev, [key]: value }));
+                                }}
+                              />
+                            </tr>
+                          );
+                        })}
+                      </VariantSizeSection>
                     );
                   })}
                 </div>
@@ -1681,6 +1697,7 @@ export default function ProductsPage() {
             <div className="grid gap-4 sm:grid-cols-3">
               <Input
                 label="Purchase Price (₹)"
+                hint={editingProduct ? undefined : 'Default cost per piece. You can adjust it on each supplier bill.'}
                 type="number"
                 step="0.01"
                 min="0"
@@ -1752,7 +1769,7 @@ export default function ProductsPage() {
                 error={errors.min_stock_level?.message}
                 {...register('min_stock_level')}
               />
-              {!editingProduct && selectedSizes.length === 0 && selectedColours.length === 0 && (
+              {!forPurchase && !editingProduct && selectedSizes.length === 0 && selectedColours.length === 0 && (
                 <Input
                   label="Opening Stock"
                   type="number"
@@ -1825,9 +1842,11 @@ export default function ProductsPage() {
           {/* Description and Status */}
           <Textarea label="Description" rows={2} {...register('description')} />
 
-          <div className="flex flex-wrap gap-6">
-            <Checkbox label="Active Product" {...register('is_active')} />
-          </div>
+          {!forPurchase && (
+            <div className="flex flex-wrap gap-6">
+              <Checkbox label="Active Product" {...register('is_active')} />
+            </div>
+          )}
         </form>
       </Modal>
 

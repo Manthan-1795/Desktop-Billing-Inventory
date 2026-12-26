@@ -16,6 +16,7 @@ import {
   Tabs,
 } from '../components/ui';
 import {
+  fetchReturnSources,
   createPurchaseReturn,
   createSalesReturn,
   fetchPurchaseReturnDetail,
@@ -23,14 +24,33 @@ import {
   fetchSalesReturnDetail,
   fetchSalesReturns,
 } from '../services/financeService';
-import { fetchInvoiceDetail, fetchInvoices } from '../services/invoiceService';
-import { fetchPurchaseDetail, fetchPurchases } from '../services/purchaseService';
 import { normalizeApiError } from '../services/api';
 import { executeIdempotentRequest } from '../utils/idempotency';
 import { useToastStore } from '../stores/toastStore';
 import { formatCurrency, formatDate, formatQuantity } from '../utils/formatters';
 import { getTodayDateStr } from '../utils/validators';
 import { formatVariantLabel } from '../utils/clothingVariants';
+
+function remaining(row) {
+  return Math.max(0, Number(row.quantity) - Number(row.returned_quantity));
+}
+
+function credit(row) {
+  const returned = Number(row.returned_quantity);
+  const amount = (qty) => Math.round(row.credit_paise * qty / Number(row.quantity));
+  return amount(returned + Number(row.return_qty)) - amount(returned);
+}
+
+function stockAvailable(rows, row, qty) {
+  if (row.current_stock == null) return true;
+  const other = rows.filter((r) => r !== row && r.variant_id === row.variant_id)
+    .reduce((sum, r) => sum + Number(r.return_qty), 0);
+  return other + qty <= Number(row.current_stock);
+}
+
+function docLabel(row) {
+  return [row.document_number, row.party, formatDate(row.document_date)].join(' · ');
+}
 
 export default function ReturnsPage() {
   const [tab, setTab] = useState('sales');
@@ -43,7 +63,10 @@ export default function ReturnsPage() {
 
   const [modalOpen, setModalOpen] = useState(false);
   const [docs, setDocs] = useState([]);
-  const [selectedDocId, setSelectedDocId] = useState('');
+  const scanRef = useRef(null);
+  const [queue, setQueue] = useState([]);
+  const [choices, setChoices] = useState([]);
+  const [lastItem, setLastItem] = useState(null);
   const [docSearch, setDocSearch] = useState('');
   const [docDropdownOpen, setDocDropdownOpen] = useState(false);
   const docBoxRef = useRef(null);
@@ -89,68 +112,130 @@ export default function ReturnsPage() {
     return () => document.removeEventListener('mousedown', handleOutside);
   }, []);
 
-  const loadSelectedDocItems = async (docId) => {
-    if (!docId) {
-      setReturnItems([]);
-      return;
-    }
-    const d = tab === 'sales' ? await fetchInvoiceDetail(docId) : await fetchPurchaseDetail(docId);
-    setReturnItems(
-      (d?.items || []).map((it) => {
-        const origQty = Number(it.quantity);
-        const alreadyReturned = tab === 'sales' ? Number(it.returned_quantity || 0) : 0;
-        const remaining = Math.max(0, origQty - alreadyReturned);
-        return {
-          item_id: it.id,
-          product_name: it.product_name,
-          size_snapshot: it.size_snapshot,
-          colour_snapshot: it.colour_snapshot,
-          max_qty: remaining,
-          orig_qty: origQty,
-          return_qty: '0',
-          restock: true,
-          unit_short_name: it.unit_short_name,
-        };
-      })
-    );
+  const selectedDocId = returnItems[0]?.document_id;
+  const selectedDoc = returnItems[0];
+  const busy = queue.length > 0 || choices.length > 0;
+  const total = returnItems.reduce((sum, row) => sum + credit(row), 0);
+  const isSale = tab === 'sales';
+  const docName = isSale ? 'invoice' : 'purchase';
+
+  useEffect(() => {
+    if (!modalOpen || !docDropdownOpen) return;
+    let active = true;
+    setDocs(null);
+    const timer = setTimeout(() => {
+      fetchReturnSources(tab, { search: docSearch.trim() || undefined })
+        .then((rows) => { if (active) setDocs(rows); })
+        .catch((err) => { if (active) { setDocs([]); setFormError(normalizeApiError(err).message); } });
+    }, 160);
+    return () => { active = false; clearTimeout(timer); };
+  }, [modalOpen, docDropdownOpen, docSearch, tab]);
+
+  const resetEntry = () => {
+    setReturnItems([]);
+    setDocDropdownOpen(false);
+    setDocSearch('');
+    setFormError('');
+    setChoices([]);
+    setQueue([]);
+    setLastItem(null);
+    returnKeyRef.current = null;
   };
 
-  const openModal = async () => {
-    setFormError('');
+  const openModal = () => {
+    resetEntry();
     setReason('');
     setReturnDate(getTodayDateStr());
-    try {
-      const res =
-        tab === 'sales'
-          ? await fetchInvoices({ page: 1, per_page: 100, status: 'finalized' })
-          : await fetchPurchases({ page: 1, per_page: 100, status: 'received' });
-      const list = res.items || [];
-      setDocs(list);
-      const firstId = list[0] ? String(list[0].id) : '';
-      setSelectedDocId(firstId);
-      setDocSearch('');
-      setDocDropdownOpen(false);
-      await loadSelectedDocItems(firstId);
-      setModalOpen(true);
-    } catch (err) {
-      addToast({ title: 'Unable to load records', description: normalizeApiError(err).message, variant: 'error' });
-    }
+    setModalOpen(true);
   };
+
+  const scan = () => {
+    const input = scanRef.current;
+    const barcode = input.value.trim().toUpperCase();
+    input.value = '';
+    input.focus();
+    if (!barcode || saving) return;
+    setDocDropdownOpen(false);
+    setQueue((prev) => [...prev, { barcode }]);
+  };
+
+  // Process one scan at a time, including scans received during the first lookup.
+  const request = queue[0];
+  useEffect(() => {
+    if (!modalOpen || !request || choices.length) return;
+    let active = true;
+    const process = async () => {
+      let rows = returnItems;
+      let target = request.line;
+      if (request.barcode) {
+        const matching = selectedDocId
+          ? rows.filter((row) => row.barcode?.toUpperCase() === request.barcode)
+          : await fetchReturnSources(tab, { barcode: request.barcode });
+        if (!matching.length) throw new Error(selectedDocId
+          ? 'This barcode does not belong to the selected ' + docName + '.'
+          : 'No eligible ' + docName + ' found for ' + request.barcode + '.');
+        const eligible = matching.filter((row) => remaining(row) > Number(row.return_qty || 0));
+        if (!eligible.length) throw new Error('All pieces for this barcode are already returned or selected.');
+        if (eligible.length > 1) {
+          if (active) setChoices(eligible);
+          return;
+        }
+        target = eligible[0];
+      }
+      if (!selectedDocId) {
+        const document_id = target?.document_id ?? request.document_id;
+        const lines = await fetchReturnSources(tab, { document_id });
+        if (!lines.length) throw new Error('This document is no longer available for returns.');
+        rows = lines.map((line) => ({ ...line, return_qty: '', restock: true }));
+      }
+      if (target) {
+        const current = rows.find((row) => row.item_id === target.item_id);
+        if (!current || remaining(current) <= Number(current.return_qty)) {
+          throw new Error('This item has already been returned or selected.');
+        }
+        const next = Number(current.return_qty) + 1;
+        if (!Number.isInteger(next) || next < 1) throw new Error('Correct the return quantity before scanning.');
+        if (!isSale && !stockAvailable(rows, current, next)) throw new Error('Insufficient stock for this purchase return.');
+        rows = rows.map((row) => row === current ? { ...row, return_qty: String(next) } : row);
+      }
+      if (active) {
+        setReturnItems(rows);
+        setLastItem(target?.item_id ?? null);
+        setFormError('');
+      }
+    };
+    process().catch((err) => {
+      if (active) setFormError(err.response ? normalizeApiError(err).message : err.message);
+    }).finally(() => {
+      if (!active) return;
+      setQueue((prev) => prev.slice(1));
+      scanRef.current?.focus({ preventScroll: true });
+    });
+    return () => { active = false; };
+  }, [modalOpen, request, choices, selectedDocId, returnItems, tab, docName, isSale]);
 
   const handleSave = async (e) => {
     e.preventDefault();
-    if (submitLockRef.current) return;
+    if (submitLockRef.current || busy) return;
+    if (scanRef.current?.value.trim()) {
+      scan();
+      return;
+    }
+    for (const row of returnItems) {
+      const qty = Number(row.return_qty);
+      if (!Number.isInteger(qty) || qty < 0 || qty > remaining(row)) {
+        setFormError('Check the return quantities. Use whole pieces within the remaining amount.');
+        return;
+      }
+      if (!isSale && qty && !stockAvailable(returnItems, row, qty)) {
+        setFormError('Insufficient stock for ' + row.product_name + '.');
+        return;
+      }
+    }
     const activeItems = returnItems.filter((it) => Number(it.return_qty || 0) > 0);
     if (!selectedDocId || activeItems.length === 0) {
       setFormError('Select a document and enter a positive return quantity for at least one item.');
       return;
-    }
-    for (const it of activeItems) {
-      const q = Number(it.return_qty);
-      if (!Number.isInteger(q) || q <= 0) {
-        setFormError('Return quantities must be whole numbers greater than zero.');
-        return;
-      }
     }
     submitLockRef.current = true;
     setSaving(true);
@@ -317,132 +402,103 @@ export default function ReturnsPage() {
 
       <Modal
         open={modalOpen}
-        onClose={() => setModalOpen(false)}
+        onClose={() => { if (!saving) setModalOpen(false); }}
         title={tab === 'sales' ? 'New Sales Return' : 'New Purchase Return'}
-        size="lg"
+        size="xl"
         footer={
           <>
-            <Button variant="outline" size="sm" onClick={() => setModalOpen(false)}>
+            <strong className="mr-auto text-sm">Return total {formatCurrency(total / 100)}</strong>
+            <Button variant="outline" size="sm" disabled={saving} onClick={() => setModalOpen(false)}>
               Cancel
             </Button>
-            <Button type="submit" form="return-form" size="sm" loading={saving}>
+            <Button type="submit" form="return-form" size="sm" disabled={busy || !returnItems.some((it) => Number(it.return_qty) > 0)} loading={saving}>
               Record Return
             </Button>
           </>
         }
       >
-        <form id="return-form" onSubmit={handleSave} className="space-y-4">
+        <form id="return-form" onSubmit={handleSave} onKeyDown={(e) => {
+          if (e.key === 'Enter' && e.target.tagName === 'INPUT') e.preventDefault();
+        }}>
+          <fieldset disabled={saving} className="min-w-0 space-y-4">
           {formError && (
             <p className="rounded-md bg-rose-50 px-3 py-2 text-xs text-rose-600 dark:bg-rose-950/40 dark:text-rose-400">
               {formError}
             </p>
           )}
+          <div className="space-y-2">
+            <label htmlFor="return-barcode" className="text-xs font-semibold">Scan product barcode</label>
+            <div className="flex gap-2">
+              <input ref={scanRef} id="return-barcode" autoFocus autoComplete="off" maxLength={64}
+                placeholder="Scan barcode or enter ID + Enter"
+                className="h-10 min-w-0 flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                onFocus={() => setDocDropdownOpen(false)}
+                onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); scan(); } }} />
+              <Button type="button" variant="outline" onClick={scan}>Add</Button>
+            </div>
+            {choices.length > 0 ? (
+              <div className="rounded-lg border border-[var(--border-color)] p-2">
+                <div className="flex items-center justify-between text-xs font-semibold">
+                  Choose the original {docName} and price
+                  <Button size="sm" variant="ghost" onClick={() => {
+                    setChoices([]); setQueue([]); scanRef.current?.focus();
+                  }}>Cancel scan</Button>
+                </div>
+                <div className="max-h-48 overflow-auto">
+                  {choices.map((line) => (
+                    <button key={line.item_id} type="button"
+                      className="flex w-full items-center justify-between gap-2 rounded px-2 py-2 text-left text-xs hover:bg-[var(--bg-hover)]"
+                      onClick={() => {
+                        setChoices([]);
+                        setQueue((prev) => [{ line }, ...prev]);
+                      }}>
+                      <span>{docLabel(line)}<br />{line.product_name} · {formatVariantLabel(line.size_snapshot, line.colour_snapshot)} · {remaining(line)} remaining</span>
+                      <strong>{formatCurrency(line.unit_price)}{Number(line.discount_percent) > 0 && ' (−' + Number(line.discount_percent) + '%)'}</strong>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : queue.length > 0 ? <p role="status">Checking {docName}…</p> : null}
+          </div>
           <div className="grid gap-4 sm:grid-cols-2">
             <div ref={docBoxRef} className="relative space-y-1.5">
-              <label className="block text-xs font-semibold text-[var(--text-primary)]/90">
-                {tab === 'sales' ? 'Finalized Invoice' : 'Received Purchase'}{' '}
-                <span className="text-rose-500">*</span>
+              <label htmlFor="return-document" className="block text-xs font-semibold">
+                {isSale ? 'Finalized invoice' : 'Received purchase'}
               </label>
-              {(() => {
-                const selectedDoc = docs.find((d) => String(d.id) === String(selectedDocId));
-                const docLabel = (d) =>
-                  tab === 'sales'
-                    ? `${d.invoice_number} — ${d.customer_name}`
-                    : `${d.purchase_number} — ${d.supplier_name}`;
-                const q = docSearch.trim().toLowerCase();
-                const filteredDocs = q
-                  ? docs.filter((d) => {
-                      const num = String(tab === 'sales' ? d.invoice_number : d.purchase_number).toLowerCase();
-                      const party = String(tab === 'sales' ? d.customer_name : d.supplier_name).toLowerCase();
-                      const dt = String(tab === 'sales' ? d.invoice_date : d.purchase_date).toLowerCase();
-                      return num.includes(q) || party.includes(q) || dt.includes(q);
-                    })
-                  : docs;
-                return (
-                  <>
-                    <div className="relative flex items-center">
-                      <Search className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-[var(--text-muted)]" />
-                      <input
-                        type="text"
-                        value={
-                          docDropdownOpen
-                            ? docSearch
-                            : selectedDoc
-                            ? docLabel(selectedDoc)
-                            : ''
-                        }
-                        onFocus={() => {
-                          setDocSearch('');
-                          setDocDropdownOpen(true);
-                        }}
-                        onChange={(e) => {
-                          setDocSearch(e.target.value);
-                          setDocDropdownOpen(true);
-                        }}
-                        placeholder={
-                          tab === 'sales'
-                            ? 'Search invoice # or customer name...'
-                            : 'Search purchase # or supplier name...'
-                        }
-                        className="h-9 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] pl-8 pr-8 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none focus:ring-2 focus:ring-[var(--accent)]/30"
-                      />
-                      {(selectedDocId || docSearch) && (
-                        <button
-                          type="button"
-                          aria-label="Clear selection"
-                          onClick={() => {
-                            setSelectedDocId('');
-                            setDocSearch('');
-                            setReturnItems([]);
-                            setDocDropdownOpen(true);
-                          }}
-                          className="absolute right-2 rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                        >
-                          <X className="h-3.5 w-3.5" />
-                        </button>
-                      )}
-                    </div>
-                    {docDropdownOpen && (
-                      <div className="absolute left-0 right-0 top-full z-30 mt-1 max-h-56 overflow-auto rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] py-1 shadow-lg">
-                        {filteredDocs.length === 0 ? (
-                          <div className="px-3 py-2 text-xs text-[var(--text-muted)]">
-                            No matching {tab === 'sales' ? 'invoice' : 'purchase'} found.
-                          </div>
-                        ) : (
-                          filteredDocs.map((d) => (
-                            <button
-                              key={d.id}
-                              type="button"
-                              onClick={() => {
-                                const idStr = String(d.id);
-                                setSelectedDocId(idStr);
-                                setDocSearch(docLabel(d));
-                                setDocDropdownOpen(false);
-                                loadSelectedDocItems(idStr);
-                              }}
-                              className={`flex w-full items-center justify-between px-3 py-2 text-left text-xs hover:bg-[var(--bg-hover)] ${
-                                String(selectedDocId) === String(d.id)
-                                  ? 'bg-[var(--bg-subtle)] font-semibold text-[var(--accent-text)]'
-                                  : 'text-[var(--text-primary)]'
-                              }`}
-                            >
-                              <span className="truncate font-medium">{docLabel(d)}</span>
-                              <span className="ml-2 shrink-0 text-[11px] text-[var(--text-muted)]">
-                                {formatCurrency(d.total_amount)}
-                              </span>
-                            </button>
-                          ))
-                        )}
-                      </div>
-                    )}
-                  </>
-                );
-              })()}
+              <div className="flex h-9 min-w-0 items-center gap-2 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 focus-within:border-[var(--accent)] focus-within:ring-2 focus-within:ring-[var(--accent)]/30">
+                <Search aria-hidden="true" className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
+                <input id="return-document" type="text" autoComplete="off" readOnly={Boolean(selectedDoc)} disabled={busy}
+                  className="h-full min-w-0 flex-1 bg-transparent text-sm text-[var(--text-primary)] outline-none"
+                  placeholder={'Or search by ' + docName + ' number or name'}
+                  value={selectedDoc ? docLabel(selectedDoc) : docSearch}
+                  onFocus={() => { if (!selectedDoc) setDocDropdownOpen(true); }}
+                  onChange={(e) => { setDocSearch(e.target.value); setDocDropdownOpen(true); }} />
+                {(selectedDoc || docSearch) && (
+                  <button type="button" aria-label="Clear selection" disabled={busy} className="shrink-0 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                    onClick={() => {
+                      if (returnItems.some((r) => Number(r.return_qty)) && !window.confirm('Clear the selected return quantities?')) return;
+                      resetEntry(); scanRef.current?.focus();
+                    }}><X className="h-4 w-4" /></button>
+                )}
+              </div>
+              {docDropdownOpen && (
+                <div className="absolute inset-x-0 top-full z-30 mt-1 max-h-52 overflow-y-auto rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] p-1 shadow-lg">
+                  {!docs?.length && <p className="p-2 text-xs">{docs ? 'No matching documents.' : 'Searching…'}</p>}
+                  {docs?.map((doc) => (
+                    <button key={doc.document_id} type="button"
+                      className="block w-full rounded p-2 text-left text-xs hover:bg-[var(--bg-hover)]"
+                      onClick={() => { setDocDropdownOpen(false); setQueue([{ document_id: doc.document_id }]); }}>
+                      {docLabel(doc)} · {formatCurrency(doc.total_amount)}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
             <Input
               label="Return Date"
               type="date"
               required
+              min={selectedDoc?.document_date}
               max={getTodayDateStr()}
               value={returnDate}
               onChange={(e) => setReturnDate(e.target.value)}
@@ -455,49 +511,41 @@ export default function ReturnsPage() {
             placeholder="Reason for return"
           />
 
-          <div className="max-h-60 space-y-2 overflow-y-auto rounded-lg border border-[var(--border-color)] p-3">
-            {returnItems.map((it, idx) => (
-              <div key={it.item_id} className="grid items-center gap-3 sm:grid-cols-12">
-                <div className="sm:col-span-5 text-xs">
-                  <p className="font-medium text-[var(--text-primary)]">{it.product_name}</p>
-                  <p className="text-[var(--text-muted)]">
-                    {formatVariantLabel(it.size_snapshot, it.colour_snapshot)
-                      ? `${formatVariantLabel(it.size_snapshot, it.colour_snapshot)} · `
-                      : ''}
-                    Orig: {formatQuantity(it.max_qty)} {it.unit_short_name}
-                  </p>
-                </div>
-                <div className="sm:col-span-3">
-                  <Input
-                    type="number"
-                    min="0"
-                    step="1"
-                    value={it.return_qty}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setReturnItems((prev) =>
-                        prev.map((row, i) => (i === idx ? { ...row, return_qty: val } : row))
-                      );
-                    }}
-                  />
-                </div>
-                {tab === 'sales' && (
-                  <div className="sm:col-span-4">
-                    <Checkbox
-                      label="Restock"
-                      checked={it.restock}
-                      onChange={(e) => {
-                        const checked = e.target.checked;
-                        setReturnItems((prev) =>
-                          prev.map((row, i) => (i === idx ? { ...row, restock: checked } : row))
-                        );
-                      }}
-                    />
+          {selectedDoc && (
+            <div className="max-h-72 divide-y divide-[var(--border-color)] overflow-auto rounded-lg border border-[var(--border-color)]">
+              {[...returnItems].sort((a, b) => Number(b.item_id === lastItem) - Number(a.item_id === lastItem)).map((it) => {
+                const left = remaining(it);
+                const update = (changes) => {
+                  setFormError('');
+                  setReturnItems((rows) => rows.map((r) => r === it ? { ...r, ...changes } : r));
+                };
+                return (
+                  <div key={it.item_id} className={'grid items-center gap-3 p-3 text-xs sm:grid-cols-[1fr_6rem_7rem] ' +
+                    (lastItem === it.item_id ? 'bg-blue-50 dark:bg-blue-950/40' : '')}>
+                    <div className="space-y-1">
+                      <p className="font-semibold text-[var(--text-primary)]">{it.product_name} · {formatVariantLabel(it.size_snapshot, it.colour_snapshot) || 'Default'}</p>
+                      <p>Original {isSale ? 'price' : 'cost'} {formatCurrency(it.unit_price)}
+                        {Number(it.discount_percent) > 0 && ' · Discount ' + Number(it.discount_percent) + '%'}
+                        {Number(it.gst_rate) > 0 && ' · GST ' + Number(it.gst_rate) + '%'}
+                      </p>
+                      <p>Original {formatQuantity(it.quantity)} · Returned {formatQuantity(it.returned_quantity)} · <strong>{left ? 'Remaining ' + left : 'Fully returned'}</strong>
+                        {!isSale && it.current_stock != null && ' · In stock ' + formatQuantity(it.current_stock)}
+                      </p>
+                    </div>
+                    <Input label="Return qty" type="number" min="0" max={left} step="1" placeholder="0"
+                      disabled={!left || busy} value={it.return_qty}
+                      onChange={(e) => update({ return_qty: e.target.value })} />
+                    <div className="space-y-2 text-right">
+                      <p className="font-semibold">{formatCurrency(credit(it) / 100)}</p>
+                      {isSale && <Checkbox label="Restock" disabled={!left || busy} checked={it.restock}
+                        onChange={(e) => update({ restock: e.target.checked })} />}
+                    </div>
                   </div>
-                )}
-              </div>
-            ))}
-          </div>
+                );
+              })}
+            </div>
+          )}
+          </fieldset>
         </form>
       </Modal>
 
@@ -522,6 +570,7 @@ export default function ReturnsPage() {
                   header: 'Size / Colour',
                   render: (r) => formatVariantLabel(r.size_snapshot, r.colour_snapshot) || 'Default',
                 },
+                { key: 'unit_price', header: isSale ? 'Original price' : 'Original cost', align: 'right', render: (r) => formatCurrency(isSale ? r.unit_price : r.unit_cost) },
                 { key: 'quantity', header: 'Qty', align: 'right', render: (r) => `${formatQuantity(r.quantity)} ${r.unit_short_name}` },
                 ...(tab === 'sales' ? [] : [{ key: 'taxable_amount', header: 'Taxable', align: 'right', render: (r) => formatCurrency(r.taxable_amount) }]),
                 { key: 'line_total', header: 'Total', align: 'right', render: (r) => formatCurrency(r.line_total) },

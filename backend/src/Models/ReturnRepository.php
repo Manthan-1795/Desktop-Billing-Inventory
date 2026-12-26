@@ -6,6 +6,52 @@ namespace App\Models;
 
 final class ReturnRepository extends BaseRepository
 {
+    public function sources(array $q): array
+    {
+        // Only fixed identifiers are interpolated. User input is always bound.
+        $sales = $q['kind'] === 'sales';
+        [$doc, $line, $type, $status, $party, $join, $price] = $sales
+            ? ['invoices', 'invoice', 'sales', 'finalized', "COALESCE(c.name, d.customer_name_snapshot, 'Walk-in Customer')",
+               'LEFT JOIN customers c ON c.id = d.customer_id', 'unit_price']
+            : ['purchases', 'purchase', 'purchase', 'received', 's.name',
+               'JOIN suppliers s ON s.id = d.supplier_id', 'unit_cost'];
+        $number = "d.{$line}_number";
+        $date = "d.{$line}_date";
+        $header = "d.id AS document_id, $number AS document_number, $date AS document_date,
+                   $party AS party, d.total_amount";
+        $params = ['status' => $status];
+        $id = (int) ($q['document_id'] ?? 0);
+        $barcode = trim($q['barcode'] ?? '');
+        if (!$id && $barcode === '') {
+            $filter = '';
+            if (trim($q['search'] ?? '') !== '') {
+                $term = '%' . trim($q['search']) . '%';
+                $extra = $sales ? '' : ' OR d.supplier_invoice_number LIKE :ref';
+                $filter = " AND ($number LIKE :num OR $party LIKE :party OR DATE_FORMAT($date, '%d/%m/%Y') LIKE :dt$extra)";
+                $params += ['num' => $term, 'party' => $term, 'dt' => $term];
+                if (!$sales) {
+                    $params['ref'] = $term;
+                }
+            }
+            return $this->fetchAll("SELECT $header FROM $doc d $join WHERE d.status = :status $filter
+                ORDER BY $date DESC, d.id DESC LIMIT 50", $params);
+        }
+        $filter = $id ? 'd.id = :lookup' : 'pv.barcode = :lookup';
+        $params['lookup'] = $id ?: $barcode;
+        return $this->fetchAll(
+            "SELECT $header, i.id AS item_id, i.product_id, i.variant_id, pv.barcode, pv.current_stock,
+                    i.product_name, i.size_snapshot, i.colour_snapshot, i.unit_short_name, i.quantity,
+                    i.$price AS unit_price, i.discount_percent, i.gst_rate, i.line_total,
+                    i.cgst_amount, i.sgst_amount, i.igst_amount,
+                    COALESCE((SELECT SUM(ri.quantity) FROM {$type}_return_items ri
+                        JOIN {$type}_returns r ON r.id = ri.{$type}_return_id
+                        WHERE ri.{$line}_item_id = i.id AND r.status = 'completed'), 0) AS returned_quantity
+             FROM $doc d $join JOIN {$line}_items i ON i.{$line}_id = d.id
+             LEFT JOIN product_variants pv ON pv.id = i.variant_id AND pv.product_id = i.product_id
+             WHERE d.status = :status AND $filter ORDER BY $date DESC, d.id DESC, i.id", $params
+        );
+    }
+
     public function paginateSalesReturns(array $filters): array
     {
         $where = [];

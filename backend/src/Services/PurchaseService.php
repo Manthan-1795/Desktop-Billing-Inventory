@@ -56,6 +56,35 @@ final class PurchaseService
         return $purchase;
     }
 
+    private function checkSupplierBill(array $data, int $exceptId = 0): ?string
+    {
+        $supplierId = (int) $data['supplier_id'];
+        $supplier = $this->purchases->lockSupplier($supplierId);
+        if (!$supplier || !$supplier['is_active']) {
+            throw new ValidationException(['supplier_id' => ['Choose an active supplier.']]);
+        }
+        $number = trim((string) ($data['supplier_invoice_number'] ?? ''));
+        if ($number === '') {
+            return null;
+        }
+        $existing = $this->purchases->findBillReference($supplierId, $number, $exceptId);
+        if ($existing) {
+            throw new ConflictException("This supplier invoice already exists on purchase {$existing['purchase_number']}.");
+        }
+        return $number;
+    }
+
+    private function recordPayment(int $purchaseId, array $payment): void
+    {
+        $valid = Validator::validate($payment, [
+            'amount' => 'required|decimal:2|positive|max_value:99999999.99',
+            'payment_method' => 'required|in:cash,upi,card,bank_transfer,cheque,other',
+            'payment_date' => 'required|date|not_future',
+            'reference_number' => 'nullable|string|max:100',
+        ]);
+        (new PaymentService())->recordSupplierPayment(['purchase_id' => $purchaseId] + $valid);
+    }
+
     public function create(array $data): array
     {
         $supplier = $this->suppliers->findById((int) $data['supplier_id']);
@@ -67,6 +96,9 @@ final class PurchaseService
         }
 
         $status = $data['status'] ?? 'received';
+        if ($status === 'draft' && isset($data['payment'])) {
+            throw new ValidationException(['payment' => ['Receive the goods before recording a payment.']]);
+        }
         $supplyType = $this->resolveSupplyType($data['supply_type'] ?? null, $supplier['state_code'] ?? null);
         $isTaxInclusive = (bool) ($data['is_tax_inclusive'] ?? false);
         $autoRoundOff = (bool) ($data['auto_round_off'] ?? false);
@@ -87,11 +119,12 @@ final class PurchaseService
             $preparedItems,
             $calc
         ): int {
+            $reference = $this->checkSupplierBill($data);
             $purchaseNumber = $this->purchases->nextPurchaseNumber();
             $id = $this->purchases->insertHeader([
                 'supplier_id' => (int) $supplier['id'],
                 'purchase_number' => $purchaseNumber,
-                'supplier_invoice_number' => $data['supplier_invoice_number'] ?? null,
+                'supplier_invoice_number' => $reference,
                 'purchase_date' => $data['purchase_date'],
                 'due_date' => $data['due_date'] ?? null,
                 'supply_type' => $supplyType,
@@ -114,6 +147,9 @@ final class PurchaseService
 
             if ($status === 'received') {
                 $this->applyStockReceipt($id, $purchaseNumber, $preparedItems);
+                if (isset($data['payment'])) {
+                    $this->recordPayment($id, $data['payment']);
+                }
             }
 
             return $id;
@@ -124,6 +160,9 @@ final class PurchaseService
 
     public function updateDraft(int $id, array $data): array
     {
+        if (isset($data['payment'])) {
+            throw new ValidationException(['payment' => ['Receive the goods before recording a payment.']]);
+        }
         $supplier = $this->suppliers->findById((int) $data['supplier_id']);
         if ($supplier === null) {
             throw new ValidationException(['supplier_id' => ['Selected supplier does not exist.']]);
@@ -152,6 +191,7 @@ final class PurchaseService
             $preparedItems,
             $calc
         ): void {
+            $reference = $this->checkSupplierBill($data, $id);
             $existing = $this->purchases->findByIdForUpdate($id);
             if ($existing === null) {
                 throw new NotFoundException('Purchase not found.');
@@ -162,7 +202,7 @@ final class PurchaseService
 
             $this->purchases->updateHeader($id, [
                 'supplier_id' => (int) $supplier['id'],
-                'supplier_invoice_number' => $data['supplier_invoice_number'] ?? null,
+                'supplier_invoice_number' => $reference,
                 'purchase_date' => $data['purchase_date'],
                 'due_date' => $data['due_date'] ?? null,
                 'supply_type' => $supplyType,
@@ -187,9 +227,14 @@ final class PurchaseService
         return $this->getDetail($id);
     }
 
-    public function receiveDraft(int $id): array
+    public function receiveDraft(int $id, array $changes = []): array
     {
-        Database::transaction(function (PDO $pdo) use ($id): void {
+        Database::transaction(function (PDO $pdo) use ($id, $changes): void {
+            $payment = $changes['payment'] ?? null;
+            unset($changes['payment']);
+            if ($changes !== []) {
+                $this->updateDraft($id, $changes);
+            }
             $existing = $this->purchases->findByIdForUpdate($id);
             if ($existing === null) {
                 throw new NotFoundException('Purchase not found.');
@@ -201,6 +246,9 @@ final class PurchaseService
                 throw new ConflictException('Cancelled purchases cannot be received.');
             }
 
+            if ($changes === []) {
+                $this->checkSupplierBill($existing, $id);
+            }
             $items = $this->purchases->getItems($id);
             if ($items === []) {
                 throw new ValidationException(['items' => ['Purchase must have at least one item to receive.']]);
@@ -208,6 +256,9 @@ final class PurchaseService
 
             $this->purchases->updateStatus($id, 'received');
             $this->applyStockReceipt($id, (string) $existing['purchase_number'], $items);
+            if ($payment !== null) {
+                $this->recordPayment($id, $payment);
+            }
         });
 
         return $this->getDetail($id);
@@ -392,6 +443,9 @@ final class PurchaseService
                 : $this->variants->findDefaultForProductForUpdate($productId);
             if ($lockedVariant === null) {
                 throw new NotFoundException('Referenced product variant not found.');
+            }
+            if (!$lockedProduct['is_active'] || !$lockedVariant['is_active'] || (int) $lockedVariant['product_id'] !== $productId) {
+                throw new ValidationException(['items' => ['A selected product or variant is no longer available. Check the purchase lines.']]);
             }
             $resolvedVariantId = (int) $lockedVariant['id'];
 

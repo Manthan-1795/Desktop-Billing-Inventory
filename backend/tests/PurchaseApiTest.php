@@ -210,6 +210,43 @@ try {
         assertPur((string) $prodRepo->findById($prodId)['current_stock'] === '10', 'Cancelling purchase reverses stock back to 10');
         assertPur(count($cancelled['stock_movements']) === 2 && $cancelled['stock_movements'][1]['movement_type'] === 'purchase_cancel', 'Cancellation appends purchase_cancel movement');
 
+        $bill = [
+            'supplier_id' => $suppId,
+            'supplier_invoice_number' => ' SUP-001-REV ',
+            'purchase_date' => $today,
+            'items' => [['product_id' => $prodId, 'quantity' => 2, 'unit_cost' => '100.00']],
+        ];
+        $pending = $purService->create($bill + ['status' => 'draft']);
+        $pendingId = (int) $pending['id'];
+        $blocked = false;
+        try {
+            $purService->create(array_replace($bill, ['supplier_invoice_number' => 'SUP-001-REV']));
+        } catch (ConflictException $e) {
+            $blocked = true;
+        }
+        assertPur($blocked, 'Supplier invoice references are trimmed and reserved by active drafts, but released on cancellation');
+        $bill['payment'] = ['payment_date' => $today, 'payment_method' => 'upi', 'amount' => '300.00'];
+        $blocked = false;
+        try {
+            $purService->receiveDraft($pendingId, $bill + ['notes' => 'Must roll back']);
+        } catch (\App\Exceptions\ValidationException $e) {
+            $blocked = true;
+        }
+        $preserved = $purService->getDetail($pendingId);
+        assertPur($blocked && $preserved['status'] === 'draft' && empty($preserved['notes'])
+            && count($preserved['stock_movements']) === 0 && (int) $prodRepo->findById($prodId)['current_stock'] === 10,
+            'Overpayment rolls back edits, receipt, ledger and stock together');
+        $bill['payment']['amount'] = '36.00';
+        $paid = $purService->receiveDraft($pendingId, $bill);
+        assertPur($paid['status'] === 'received' && $paid['paid_amount'] === '36.00'
+            && $paid['balance_amount'] === '200.00' && $paid['payment_status'] === 'partial'
+            && count($paid['stock_movements']) === 1, 'Draft edits, receipt and supplier payment commit together');
+        $bill['payment']['amount'] = '236.00';
+        $bill['supplier_invoice_number'] = 'SUP-002';
+        $full = $purService->create($bill);
+        assertPur($full['payment_status'] === 'paid' && $full['balance_amount'] === '0.00'
+            && (int) $prodRepo->findById($prodId)['current_stock'] === 14, 'A fully paid receipt adds its stock once');
+
         throw new PurchaseTestRollback();
     });
 } catch (PurchaseTestRollback $ignored) {

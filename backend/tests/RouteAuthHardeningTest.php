@@ -111,6 +111,7 @@ try {
         ['POST', '/api/v1/supplier-payments'],
         ['GET', '/api/v1/supplier-payments/1'],
         ['PATCH', '/api/v1/supplier-payments/1/reverse'],
+        ['GET', '/api/v1/return-sources'],
         ['GET', '/api/v1/sales-returns'],
         ['POST', '/api/v1/sales-returns'],
         ['GET', '/api/v1/sales-returns/1'],

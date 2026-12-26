@@ -44,6 +44,58 @@ final class ReturnService
         $this->variants = $variants ?? new ProductVariantRepository();
     }
 
+    public function sources(array $q): array
+    {
+        $rows = $this->returns->sources($q);
+        if (empty($q['document_id']) || !$rows) {
+            return $rows;
+        }
+
+        // Allocate the original document total (including bill discounts and rounding)
+        // across its saved lines. Cumulative rounding keeps partial returns consistent.
+        $weights = array_map(fn ($row) => $this->toPaise($row['line_total']), $rows);
+        $sum = array_sum($weights);
+        $total = $this->toPaise($rows[0]['total_amount']);
+        $running = $allocated = 0;
+        foreach ($rows as $i => &$row) {
+            $running += $weights[$i];
+            $next = $sum ? (int) round($total * $running / $sum) : 0;
+            $row['credit_paise'] = $next - $allocated;
+            $allocated = $next;
+        }
+        return $rows;
+    }
+
+    private function calculateReturn(array $requests): array
+    {
+        $money = static fn (int $paise): string => number_format($paise / 100, 2, '.', '');
+        $totals = array_fill_keys(['taxable_amount', 'cgst_amount', 'sgst_amount', 'igst_amount', 'total_amount'], 0);
+        $items = [];
+        foreach ($requests as [$line, $quantity]) {
+            $previous = (int) $line['returned_quantity'];
+            $count = (int) $line['quantity'];
+            $portion = static fn (int $value): int =>
+                (int) round($value * ($previous + $quantity) / $count) - (int) round($value * $previous / $count);
+            $amount = $portion($line['credit_paise']);
+            $item = [
+                'unit_price' => $line['unit_price'], 'quantity' => $quantity,
+                'gst_rate' => $line['gst_rate'], 'line_total' => $money($amount),
+            ];
+            $totals['total_amount'] += $amount;
+            foreach (['cgst_amount', 'sgst_amount', 'igst_amount'] as $field) {
+                $tax = min($amount, $portion($this->toPaise($line[$field])));
+                $totals[$field] += $tax;
+                $item[$field] = $money($tax);
+                $amount -= $tax;
+            }
+            $totals['taxable_amount'] += $amount;
+            $item['taxable_amount'] = $money($amount);
+            $items[] = $item;
+        }
+        return array_map($money, $totals) + ['round_off' => '0.00', 'items' => $items];
+    }
+
+
     public function listSalesReturns(array $filters): array
     {
         return $this->returns->paginateSalesReturns($filters);
@@ -81,10 +133,7 @@ final class ReturnService
                 ]);
             }
 
-            $origItems = [];
-            foreach ($this->invoices->getItems($invoiceId) as $oi) {
-                $origItems[(int) $oi['id']] = $oi;
-            }
+            $origItems = array_column($this->sources(['kind' => 'sales', 'document_id' => $invoiceId]), null, 'item_id');
 
             $calcInputs = [];
             $meta = [];
@@ -103,8 +152,10 @@ final class ReturnService
                 }
 
                 $orig = $origItems[$itemId];
+                // A repeated source line must not bypass the remaining quantity check.
+                unset($origItems[$itemId]);
                 $origMilli = $this->toMilli($orig['quantity']);
-                $alreadyMilli = $this->toMilli($this->returns->getAlreadyReturnedInvoiceItemQty($itemId));
+                $alreadyMilli = $this->toMilli($orig['returned_quantity']);
                 $reqMilli = $this->toMilli($v['quantity']);
 
                 if ($reqMilli > ($origMilli - $alreadyMilli)) {
@@ -115,14 +166,7 @@ final class ReturnService
                     ]);
                 }
 
-                $calcInputs[] = [
-                    'quantity' => $v['quantity'],
-                    'unit_price' => $orig['unit_price'],
-                    'discount_percent' => $orig['discount_percent'],
-                    'gst_rate' => $orig['gst_rate'],
-                    'tax_type' => $orig['tax_type'],
-                    'is_tax_inclusive' => (bool) $orig['is_tax_inclusive'],
-                ];
+                $calcInputs[] = [$orig, (int) $v['quantity']];
 
                 $restock = array_key_exists('restock', $v) ? (bool) $v['restock'] : true;
                 $pid = (int) $orig['product_id'];
@@ -142,13 +186,7 @@ final class ReturnService
                 ];
             }
 
-            // Only older, taxed sales need their original tax split on a return.
-            $hasTax = array_filter($calcInputs, static fn (array $item): bool =>
-                $item['tax_type'] === 'taxable' && (float) $item['gst_rate'] > 0
-            );
-            $calc = $hasTax
-                ? GstCalculator::calculate($calcInputs, (string) $invoice['supply_type'], false)
-                : SalePricing::calculate($calcInputs);
+            $calc = $this->calculateReturn($calcInputs);
             $returnNumber = $this->returns->nextReturnNumber('sales');
 
             $refundAmount = isset($data['refund_amount'])
@@ -260,10 +298,7 @@ final class ReturnService
                 ]);
             }
 
-            $origItems = [];
-            foreach ($this->purchases->getItems($purchaseId) as $oi) {
-                $origItems[(int) $oi['id']] = $oi;
-            }
+            $origItems = array_column($this->sources(['kind' => 'purchase', 'document_id' => $purchaseId]), null, 'item_id');
 
             $calcInputs = [];
             $meta = [];
@@ -281,8 +316,10 @@ final class ReturnService
                 }
 
                 $orig = $origItems[$itemId];
+                // A repeated source line must not bypass the remaining quantity check.
+                unset($origItems[$itemId]);
                 $origMilli = $this->toMilli($orig['quantity']);
-                $alreadyMilli = $this->toMilli($this->returns->getAlreadyReturnedPurchaseItemQty($itemId));
+                $alreadyMilli = $this->toMilli($orig['returned_quantity']);
                 $reqMilli = $this->toMilli($v['quantity']);
 
                 if ($reqMilli > ($origMilli - $alreadyMilli)) {
@@ -293,22 +330,14 @@ final class ReturnService
                     ]);
                 }
 
-                $calcInputs[] = [
-                    'quantity' => $v['quantity'],
-                    'unit_price' => $orig['unit_cost'],
-                    'discount_percent' => $orig['discount_percent'],
-                    'gst_rate' => $orig['gst_rate'],
-                    'tax_type' => 'taxable',
-                    'is_tax_inclusive' => (bool) $purchase['is_tax_inclusive'],
-                ];
+                $calcInputs[] = [$orig, (int) $v['quantity']];
 
                 $pid = (int) $orig['product_id'];
                 $vid = isset($orig['variant_id']) && (int) $orig['variant_id'] > 0 ? (int) $orig['variant_id'] : 0;
-                $bKey = "{$pid}:{$vid}";
-                if (!isset($deductByProduct[$bKey])) {
-                    $deductByProduct[$bKey] = ['product_id' => $pid, 'variant_id' => $vid, 'qty_milli' => 0];
-                }
-                $deductByProduct[$bKey]['qty_milli'] += $reqMilli;
+                $deductByProduct["{$pid}:{$vid}:{$itemId}"] = [
+                    'product_id' => $pid, 'variant_id' => $vid, 'qty_milli' => $reqMilli,
+                    'unit_cost' => $orig['unit_price'],
+                ];
                 $meta[] = [
                     'purchase_item_id' => $itemId,
                     'product_id' => $pid,
@@ -316,7 +345,7 @@ final class ReturnService
                 ];
             }
 
-            $calc = GstCalculator::calculate($calcInputs, (string) $purchase['supply_type'], false);
+            $calc = $this->calculateReturn($calcInputs);
             $returnNumber = $this->returns->nextReturnNumber('purchase');
 
             $rid = $this->returns->insertPurchaseReturnHeader([
@@ -369,7 +398,7 @@ final class ReturnService
                     'movement_type' => 'purchase_return',
                     'quantity_change' => '-' . $this->fromMilli($qtyMilli),
                     'balance_after' => $newStock,
-                    'unit_cost' => $locked['cost_price'],
+                    'unit_cost' => $bucket['unit_cost'],
                     'reference_type' => 'purchase_return',
                     'reference_id' => $rid,
                     'notes' => "Stock deducted ({$lockedVariant['size']} / {$lockedVariant['colour']}) via purchase return {$returnNumber}",

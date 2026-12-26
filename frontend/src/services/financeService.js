@@ -1,5 +1,10 @@
 import { apiClient } from './api';
 
+export async function fetchReturnSources(kind, params) {
+  const res = await apiClient.get('/v1/return-sources', { params: { kind, ...params } });
+  return res.data.data;
+}
+
 export async function fetchCustomerPayments(params = {}) {
   const res = await apiClient.get('/v1/payments', { params });
   return res.data?.data || { items: [], pagination: { page: 1, total_pages: 1, total: 0 } };

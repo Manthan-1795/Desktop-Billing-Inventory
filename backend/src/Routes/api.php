@@ -192,6 +192,7 @@ return static function (Router $router): void {
         $v1->patch('/supplier-payments/{id:\d+}/reverse', $idempotent([$paymentController, 'reverseSupplier']));
 
         // Sales & Purchase Returns
+        $v1->get('/return-sources', $auth([$returnController, 'sources']));
         $v1->get('/sales-returns', $auth([$returnController, 'indexSales']));
         $v1->post('/sales-returns', $idempotent([$returnController, 'storeSales']));
         $v1->get('/sales-returns/{id:\d+}', $auth([$returnController, 'showSales']));

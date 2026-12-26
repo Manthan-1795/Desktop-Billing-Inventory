@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { CheckCircle2, Eye, Pencil, Plus, Search, Trash2, X, XCircle } from 'lucide-react';
 import {
@@ -37,7 +37,14 @@ import { executeIdempotentRequest } from '../utils/idempotency';
 import { useToastStore } from '../stores/toastStore';
 import { formatCurrency, formatDate, formatDateTime, formatQuantity } from '../utils/formatters';
 import { getTodayDateStr, isNotFutureDate, isValidDateStr } from '../utils/validators';
-import { formatVariantLabel, getColourHex } from '../utils/clothingVariants';
+import { formatVariantLabel } from '../utils/clothingVariants';
+import { VariantColour, VariantQuantity, VariantSizeSection } from '../components/VariantSizeSection';
+import {
+  activeVariants, loadPurchaseOptions, purchaseItem, purchasePreview,
+  restorePurchaseItems, scanPurchaseVariant, validAmount, purchaseCost, setPurchaseJump,
+} from '../utils/purchaseEntry';
+
+const PurchaseProductEditor = lazy(() => import('./ProductsPage'));
 
 const STATUS_BADGE = {
   received: 'success',
@@ -45,58 +52,154 @@ const STATUS_BADGE = {
   cancelled: 'danger',
 };
 
-function computePreviewTotals(items, supplyType, isTaxInclusive) {
-  let subtotal = 0;
-  let discountTotal = 0;
-  let taxableTotal = 0;
-  let cgstTotal = 0;
-  let sgstTotal = 0;
-  let igstTotal = 0;
-  let grandTotal = 0;
-
-  for (const row of items) {
-    const qty = Number(row.quantity || 0);
-    const cost = Number(row.unit_cost || 0);
-    const discPct = Number(row.discount_percent || 0);
-    const gstRate = row.tax_type === 'taxable' ? Number(row.gst_rate || 0) : 0;
-
-    const gross = qty * cost;
-    const disc = gross * (discPct / 100);
-    const net = Math.max(0, gross - disc);
-
-    let taxable = net;
-    let tax = 0;
-    let lineTotal = net;
-
-    if (isTaxInclusive && gstRate > 0) {
-      taxable = net / (1 + gstRate / 100);
-      tax = net - taxable;
-      lineTotal = net;
-    } else if (gstRate > 0) {
-      tax = taxable * (gstRate / 100);
-      lineTotal = taxable + tax;
-    }
-
-    subtotal += gross;
-    discountTotal += disc;
-    taxableTotal += taxable;
-    if (supplyType === 'inter_state') {
-      igstTotal += tax;
-    } else {
-      cgstTotal += tax / 2;
-      sgstTotal += tax / 2;
-    }
-    grandTotal += lineTotal;
+function PurchaseVariants({ item, variants, unit, scan, onToggleCosts, onChange, onJump }) {
+  const listRef = useRef(null);
+  const scannedRow = useRef(null);
+  const bySize = new Map();
+  let total = 0;
+  for (const variant of variants) {
+    if (!bySize.has(variant.size)) bySize.set(variant.size, []);
+    bySize.get(variant.size).push(variant);
+    total += Number(item.variant_qtys[variant.id] || 0);
   }
+  const groups = [...bySize].sort(([a], [b]) => Number(a) - Number(b));
+  const { jump } = item;
+  const hasCustomCosts = variants.some((v) => Number(purchaseCost(item, v.id)) !== Number(item.unit_cost));
+  const showCosts = Boolean(jump) || (item.showCosts ?? hasCustomCosts);
+  const sizes = groups.map(([size]) => size).filter((size) => Number(size) > 0);
 
+  useEffect(() => {
+    // Scroll just the size list. The barcode field stays ready for the next scan.
+    const list = listRef.current;
+    const row = scannedRow.current;
+    if (!scan || !list || !row) return;
+    const section = row.closest('table').parentElement;
+    const anchor = section.offsetHeight <= list.clientHeight ? section : row;
+    const top = anchor.getBoundingClientRect().top - list.getBoundingClientRect().top;
+    const offset = anchor === row ? (list.clientHeight - row.offsetHeight) / 2 : 0;
+    list.scrollTop += top - offset;
+  }, [scan]);
+
+  return (
+    <div className="space-y-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <p className="text-xs font-medium text-[var(--text-secondary)]">Purchase quantities</p>
+          <p className="text-[11px] text-[var(--text-muted)]">
+            {jump ? 'Change a colour’s cost to override the jump for this bill.' : 'Unit cost (all) sets one cost for every variant on this bill.'}
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-3">
+          {sizes.length > 1 && (
+            <Checkbox
+              label="Purchase price jump"
+              checked={Boolean(jump)}
+              onChange={(e) => onJump(e.target.checked
+                ? { base: item.unit_cost, start: sizes[0], step: '10.00' }
+                : null)}
+            />
+          )}
+          <Checkbox
+            label="Edit cost by size & colour"
+            checked={showCosts}
+            disabled={Boolean(jump)}
+            onChange={(e) => onToggleCosts(e.target.checked)}
+          />
+          <span className="text-xs font-semibold text-[var(--text-primary)]">
+            Total Qty: {formatQuantity(total)} {unit}
+          </span>
+        </div>
+      </div>
+      {jump && (
+        <div className="grid gap-3 rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] p-3 sm:grid-cols-[1fr_1fr_2fr] sm:items-end">
+          <Select label="Starting size" value={jump.start}
+            options={sizes.map((size) => ({ value: size, label: String(size) }))}
+            onChange={(e) => onJump({ ...jump, start: e.target.value })} />
+          <Input label="Jump amount (₹)" type="number" min="0.01" step="0.01"
+            value={jump.step} onChange={(e) => onJump({ ...jump, step: e.target.value })} />
+          {jump.error ? <p role="alert" className="text-xs text-rose-600">{jump.error}</p> : (
+            <p className="pb-1 text-xs leading-5 text-[var(--text-secondary)]">
+              Size {jump.start} starts at {formatCurrency(jump.base)}. Each increase of 2 adds {formatCurrency(jump.step)}.
+              {' '}Smaller sizes keep their costs.
+            </p>
+          )}
+        </div>
+      )}
+      <div ref={listRef} className="max-h-72 space-y-2.5 overflow-y-auto pr-1">
+        {groups.map(([size, colours]) => (
+          <VariantSizeSection
+            key={size}
+            size={size}
+            count={colours.length}
+            quantityHeading="Purchase qty"
+            stockHeading="In stock"
+            priceHeading={showCosts || hasCustomCosts ? 'Unit cost (₹)' : null}
+          >
+            {colours.map((v) => {
+              const scanned = scan?.variantId === v.id;
+              const cost = purchaseCost(item, v.id);
+              return (
+                <tr
+                  key={v.id}
+                  ref={scanned ? scannedRow : null}
+                  className={scanned ? 'bg-blue-50 dark:bg-blue-950/40' : 'hover:bg-[var(--bg-hover)]/30'}
+                >
+                  <VariantColour colour={v.colour} />
+                  <td className="px-2 text-center">
+                    <span className="inline-block min-w-10 rounded-md bg-[var(--bg-subtle)] px-2 py-1 font-semibold tabular-nums text-[var(--text-secondary)]">
+                      {formatQuantity(v.current_stock)}
+                    </span>
+                  </td>
+                  {!showCosts && hasCustomCosts && (
+                    <td className="px-3 text-right tabular-nums">{formatCurrency(cost)}</td>
+                  )}
+                  {showCosts && (
+                    <td className="px-3 py-1.5 text-right">
+                      {jump && item.manualCosts?.[v.id] !== undefined && (
+                        <button type="button" className="mr-2 text-xs text-[var(--accent-text)] hover:underline"
+                          aria-label={'Reset cost ' + size + ' ' + v.colour}
+                          onClick={() => onChange('manualCosts', v.id, undefined)}>Reset</button>
+                      )}
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        aria-label={'Unit cost ' + size + ' ' + v.colour}
+                        value={cost}
+                        onChange={(e) => onChange('manualCosts', v.id, e.target.value)}
+                        className="h-8 w-28 max-w-full rounded border border-[var(--border-color)] bg-[var(--bg-surface)] px-2 text-right text-xs tabular-nums focus:border-blue-500 focus:outline-none"
+                      />
+                    </td>
+                  )}
+                  <VariantQuantity
+                    size={size}
+                    colour={v.colour}
+                    value={item.variant_qtys[v.id] ?? ''}
+                    onChange={(e) => onChange('variant_qtys', v.id, e.target.value)}
+                  />
+                </tr>
+              );
+            })}
+          </VariantSizeSection>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function blankPurchase() {
   return {
-    subtotal,
-    discountTotal,
-    taxableTotal,
-    cgstTotal,
-    sgstTotal,
-    igstTotal,
-    grandTotal,
+    supplier_id: '',
+    supplier_invoice_number: '',
+    purchase_date: getTodayDateStr(),
+    due_date: '',
+    supply_type: 'intra_state',
+    is_tax_inclusive: false,
+    notes: '',
+    items: [],
+    paid: '',
+    method: 'cash',
+    reference: '',
   };
 }
 
@@ -125,16 +228,22 @@ export default function PurchasesPage() {
   const [supplierSearch, setSupplierSearch] = useState('');
   const [supplierDropdownOpen, setSupplierDropdownOpen] = useState(false);
   const supplierBoxRef = useRef(null);
-  const [form, setForm] = useState({
-    supplier_id: '',
-    supplier_invoice_number: '',
-    purchase_date: getTodayDateStr(),
-    due_date: '',
-    supply_type: 'intra_state',
-    is_tax_inclusive: false,
-    notes: '',
-    items: [],
-  });
+  const [form, setForm] = useState(blankPurchase);
+  const [creatingProduct, setCreatingProduct] = useState(false);
+  const [loadingOptions, setLoadingOptions] = useState(true);
+  const [optionsError, setOptionsError] = useState('');
+  const [scanMessage, setScanMessage] = useState('');
+  const [lastScan, setLastScan] = useState(null);
+  const barcodeInput = useRef(null);
+  const barcodeMap = useMemo(() => {
+    const map = new Map();
+    for (const product of products) {
+      for (const variant of activeVariants(product)) {
+        if (variant.barcode) map.set(String(variant.barcode).trim().toUpperCase(), { product, variant });
+      }
+    }
+    return map;
+  }, [products]);
 
   const [detailOpen, setDetailOpen] = useState(false);
   const [detail, setDetail] = useState(null);
@@ -146,15 +255,18 @@ export default function PurchasesPage() {
   const addToast = useToastStore((s) => s.addToast);
 
   const loadMeta = useCallback(async () => {
+    setLoadingOptions(true);
+    setOptionsError('');
     try {
-      const [suppRes, prodRes] = await Promise.all([
-        fetchSuppliers({ page: 1, per_page: 100, is_active: '1' }),
-        fetchProducts({ page: 1, per_page: 100, is_active: '1' }),
+      const [supplierList, productList] = await Promise.all([
+        loadPurchaseOptions(fetchSuppliers), loadPurchaseOptions(fetchProducts),
       ]);
-      setSuppliers(suppRes.items || []);
-      setProducts(prodRes.items || []);
-    } catch {
-      // Handled by main load
+      setSuppliers(supplierList);
+      setProducts(productList);
+    } catch (err) {
+      setOptionsError(normalizeApiError(err).message);
+    } finally {
+      setLoadingOptions(false);
     }
   }, []);
 
@@ -198,84 +310,75 @@ export default function PurchasesPage() {
     return () => document.removeEventListener('mousedown', handleOutside);
   }, []);
 
-  const makeEmptyItem = () => {
-    const first = products[0];
-    const vars = first?.variants || [];
-    const variantQtys = {};
-    if (vars.length === 1 && vars[0].size === 'Default') {
-      variantQtys[String(vars[0].id)] = '1';
-    }
-    return {
-      product_id: first ? String(first.id) : '',
-      unit_cost: first ? String(first.cost_price) : '0.00',
-      discount_percent: '0.00',
-      gst_rate: first ? String(first.gst_rate) : '0.00',
-      tax_type: first ? first.tax_type : 'taxable',
-      variant_qtys: variantQtys,
-    };
-  };
-
-  const openCreateModal = () => {
-    setEditingId(null);
+  const startPurchase = (data, id = null) => {
+    setEditingId(id);
     setFormError('');
     setSupplierSearch('');
     setSupplierDropdownOpen(false);
-    setForm({
-      supplier_id: suppliers[0] ? String(suppliers[0].id) : '',
-      supplier_invoice_number: '',
-      purchase_date: getTodayDateStr(),
-      due_date: '',
-      supply_type: 'intra_state',
-      is_tax_inclusive: false,
-      notes: '',
-      items: products.length > 0 ? [makeEmptyItem()] : [],
-    });
+    setScanMessage('');
+    setLastScan(null);
+    purchaseKeyRef.current = null;
+    setForm(data);
     setFormOpen(true);
   };
 
+  const openCreateModal = () => startPurchase(blankPurchase());
+
   const openEditDraftModal = async (purchaseId) => {
-    setFormError('');
     try {
       const d = await fetchPurchaseDetail(purchaseId);
-      setEditingId(d.id);
-      const grouped = new Map();
-      for (const it of d.items || []) {
-        const pid = String(it.product_id);
-        if (!grouped.has(pid)) {
-          grouped.set(pid, {
-            product_id: pid,
-            unit_cost: String(it.unit_cost),
-            discount_percent: String(it.discount_percent),
-            gst_rate: String(it.gst_rate),
-            tax_type: 'taxable',
-            variant_qtys: {},
-          });
-        }
-        const entry = grouped.get(pid);
-        if (it.variant_id) {
-          entry.variant_qtys[String(it.variant_id)] = String(Number(it.quantity));
-        } else {
-          const prod = products.find((p) => String(p.id) === pid);
-          const defVar = prod?.variants?.[0];
-          if (defVar) {
-            entry.variant_qtys[String(defVar.id)] = String(Number(it.quantity));
-          }
-        }
-      }
-      setForm({
+      startPurchase({
+        ...blankPurchase(),
         supplier_id: String(d.supplier_id),
         supplier_invoice_number: d.supplier_invoice_number || '',
         purchase_date: d.purchase_date,
         due_date: d.due_date || '',
         supply_type: d.supply_type || 'intra_state',
-        is_tax_inclusive: Boolean(d.is_tax_inclusive),
+        is_tax_inclusive: Boolean(Number(d.is_tax_inclusive)),
         notes: d.notes || '',
-        items: Array.from(grouped.values()),
-      });
-      setFormOpen(true);
+        items: restorePurchaseItems(d.items, products),
+      }, d.id);
     } catch (err) {
       addToast({ title: 'Unable to load draft', description: normalizeApiError(err).message, variant: 'error' });
     }
+  };
+
+  const includeNewProduct = (product) => {
+    setCreatingProduct(false);
+    if (!product?.id || !activeVariants(product).length) {
+      setFormError('Product saved. Select it from the refreshed list to continue.');
+      loadMeta();
+      return;
+    }
+    setProducts((current) => [product, ...current.filter((p) => p.id !== product.id)]);
+    setForm((f) => ({
+      ...f,
+      items: [purchaseItem(product), ...f.items.filter((item) => item.product_id)],
+    }));
+    setFormError('');
+    setScanMessage(product.name + ' added to this purchase. Enter quantities below.');
+    setLastScan(null);
+  };
+
+  const scanBarcode = () => {
+    const input = barcodeInput.current;
+    if (!input) return;
+    const code = input.value.trim().toUpperCase();
+    input.value = '';
+    input.focus();
+    if (!code || formSaving) return;
+    const match = barcodeMap.get(code);
+    if (!match) {
+      setScanMessage('');
+      setLastScan(null);
+      setFormError('No active variant matches barcode ' + code + '. Check the label or select the product manually.');
+      return;
+    }
+    const { product, variant } = match;
+    setForm((f) => ({ ...f, items: scanPurchaseVariant(f.items, product, variant) }));
+    setFormError('');
+    setLastScan({ variantId: variant.id });
+    setScanMessage('Added 1 × ' + product.name + ' · ' + variant.size + ' / ' + variant.colour);
   };
 
   const openDetailModal = async (id) => {
@@ -292,81 +395,38 @@ export default function PurchasesPage() {
     }
   };
 
+  const updateItem = (index, change) => {
+    setForm((f) => ({
+      ...f,
+      items: f.items.map((item, i) => i === index ? change(item) : item),
+    }));
+  };
+
   const handleItemProductChange = (idx, productId) => {
-    const prod = products.find((p) => String(p.id) === String(productId));
-    const vars = prod?.variants || [];
-    const variantQtys = {};
-    if (vars.length === 1 && vars[0].size === 'Default') {
-      variantQtys[String(vars[0].id)] = '1';
-    }
-    setForm((prev) => {
-      const next = [...prev.items];
-      next[idx] = {
-        ...next[idx],
-        product_id: productId,
-        unit_cost: prod ? String(prod.cost_price) : next[idx].unit_cost,
-        gst_rate: prod ? String(prod.gst_rate) : next[idx].gst_rate,
-        tax_type: prod ? prod.tax_type : 'taxable',
-        variant_qtys: variantQtys,
-      };
-      return { ...prev, items: next };
-    });
+    const product = products.find((p) => String(p.id) === String(productId));
+    updateItem(idx, (item) => item.product_id === String(productId) ? item : purchaseItem(product));
+    setScanMessage('');
+    setLastScan(null);
   };
 
   const handleItemFieldChange = (idx, field, value) => {
-    setForm((prev) => {
-      const next = [...prev.items];
-      next[idx] = { ...next[idx], [field]: value };
-      return { ...prev, items: next };
-    });
+    updateItem(idx, (item) => ({
+      ...item,
+      [field]: value,
+      ...(field === 'unit_cost' ? { variant_costs: {}, manualCosts: {} } : {}),
+    }));
   };
 
-  const handleVariantQtyChange = (idx, variantId, value) => {
-    setForm((prev) => {
-      const next = [...prev.items];
-      next[idx] = {
-        ...next[idx],
-        variant_qtys: {
-          ...(next[idx].variant_qtys || {}),
-          [String(variantId)]: value,
-        },
-      };
-      return { ...prev, items: next };
-    });
+  const handleVariantChange = (idx, field, id, value) => {
+    updateItem(idx, (item) => ({ ...item, [field]: { ...item[field], [id]: value } }));
   };
 
-  const flattenedItems = [];
-  for (const item of form.items) {
-    const prod = products.find((p) => String(p.id) === String(item.product_id));
-    const vars = prod?.variants || [];
-    if (vars.length > 0) {
-      for (const v of vars) {
-        const raw = item.variant_qtys?.[String(v.id)];
-        const q = Number(raw || 0);
-        if (raw !== undefined && raw !== '' && (!Number.isInteger(q) || q < 0)) {
-          setFormError(`Quantity for ${prod?.name} (${v.size} / ${v.colour}) must be a whole number.`);
-          return;
-        }
-        if (Number.isInteger(q) && q > 0) {
-          const useVariantCost =
-            v.cost_price != null &&
-            Number(item.unit_cost) === Number(prod?.cost_price ?? 0);
-          const effectiveUnitCost = useVariantCost
-            ? Number(v.cost_price)
-            : Number(item.unit_cost || 0);
-          flattenedItems.push({
-            product_id: Number(item.product_id),
-            variant_id: Number(v.id),
-            quantity: q,
-            unit_cost: effectiveUnitCost.toFixed(2),
-            discount_percent: Number(item.discount_percent || 0).toFixed(2),
-            gst_rate: Number(item.gst_rate || 0).toFixed(2),
-            tax_type: item.tax_type || 'taxable',
-          });
-        }
-      }
-    }
-  }
+  const preview = useMemo(() => purchasePreview(form), [form]);
+  const totalPurchaseQty = preview.totalQuantity;
+  const scannedIndex = lastScan
+    ? form.items.findIndex((item) => Number(item.variant_qtys[lastScan.variantId]) > 0)
+    : -1;
+  const balance = preview.grandTotal - Number(form.paid || 0);
 
   const handleSavePurchase = async (targetStatus) => {
     if (!isNotFutureDate(form.purchase_date)) {
@@ -377,12 +437,20 @@ export default function PurchasesPage() {
       setFormError('Due date cannot be earlier than the purchase date.');
       return;
     }
-    if (!form.supplier_id) {
+    if (!suppliers.some((s) => String(s.id) === form.supplier_id)) {
       setFormError('Please select a supplier.');
       return;
     }
-    if (flattenedItems.length === 0) {
-      setFormError('Enter a positive quantity for at least one product or size/colour variant.');
+    if (preview.error || !preview.lines.length) {
+      setFormError(preview.error || 'Add a product and enter the quantity.');
+      return;
+    }
+    if (!validAmount(form.paid || 0) || balance < 0) {
+      setFormError('Paid now must be between zero and the grand total, with up to two decimal places.');
+      return;
+    }
+    if (Number(form.paid) > 0 && targetStatus === 'draft') {
+      setFormError('Clear Paid now to save a draft. A supplier payment can only be recorded when receiving goods.');
       return;
     }
     if (submitLockRef.current) return;
@@ -393,24 +461,31 @@ export default function PurchasesPage() {
 
     const payload = {
       supplier_id: Number(form.supplier_id),
-      supplier_invoice_number: form.supplier_invoice_number || null,
+      supplier_invoice_number: form.supplier_invoice_number.trim() || null,
       purchase_date: form.purchase_date,
       due_date: form.due_date || null,
       supply_type: form.supply_type,
       is_tax_inclusive: form.is_tax_inclusive,
       status: targetStatus,
       notes: form.notes || null,
-      items: flattenedItems.map(({ tax_type, ...rest }) => rest),
+      items: preview.lines,
     };
+    if (Number(form.paid) > 0) {
+      payload.payment = {
+        amount: Number(form.paid).toFixed(2),
+        payment_method: form.method,
+        payment_date: getTodayDateStr(),
+        reference_number: form.reference.trim() || null,
+      };
+    }
 
     try {
       if (editingId) {
-        await updatePurchaseDraft(editingId, payload);
         if (targetStatus === 'received') {
           const { recoveredMessage } = await executeIdempotentRequest({
             keyRef: purchaseKeyRef,
             prefix: 'pur_rcv',
-            fn: (key) => receivePurchase(editingId, key),
+            fn: (key) => receivePurchase(editingId, key, payload),
             alreadyCommittedMessage: 'This purchase was already received.',
           });
           addToast({
@@ -418,6 +493,7 @@ export default function PurchasesPage() {
             variant: 'success',
           });
         } else {
+          await updatePurchaseDraft(editingId, payload);
           addToast({ title: 'Draft purchase updated', variant: 'success' });
         }
       } else {
@@ -439,6 +515,7 @@ export default function PurchasesPage() {
       setFormOpen(false);
       loadPurchases();
       if (targetStatus === 'received') {
+        loadMeta();
         window.dispatchEvent(new Event('inventory-updated'));
       }
     } catch (err) {
@@ -462,6 +539,8 @@ export default function PurchasesPage() {
       }
       setActionConfirm(null);
       loadPurchases();
+      loadMeta();
+      window.dispatchEvent(new Event('inventory-updated'));
     } catch (err) {
       addToast({ title: 'Action failed', description: normalizeApiError(err).message, variant: 'error' });
       setActionConfirm(null);
@@ -470,16 +549,13 @@ export default function PurchasesPage() {
     }
   };
 
-  const preview = computePreviewTotals(flattenedItems, form.supply_type, form.is_tax_inclusive);
-  const totalPurchaseQty = flattenedItems.reduce((acc, it) => acc + Number(it.quantity), 0);
-
   return (
     <div className="space-y-6">
       <PageHeader
         title="Purchases"
         description="Record supplier purchases, calculate GST, and receive goods into inventory."
         actions={
-          <Button size="md" onClick={openCreateModal}>
+          <Button size="md" onClick={openCreateModal} disabled={loadingOptions || Boolean(optionsError)}>
             <Plus className="h-4 w-4" />
             New Purchase
           </Button>
@@ -542,6 +618,7 @@ export default function PurchasesPage() {
         />
         </div>
       </PageHeader>
+      {optionsError && <ErrorState description={optionsError} onRetry={loadMeta} />}
 
       {loading ? (
         <div className="py-12 text-center">
@@ -593,6 +670,12 @@ export default function PurchasesPage() {
                 render: (row) => <span className="font-medium">{formatCurrency(row.total_amount)}</span>,
               },
               {
+                key: 'balance_amount',
+                header: 'Balance due',
+                align: 'right',
+                render: (row) => row.status === 'received' ? formatCurrency(row.balance_amount) : '—',
+              },
+              {
                 key: 'status',
                 header: 'Status',
                 render: (row) => (
@@ -610,7 +693,7 @@ export default function PurchasesPage() {
                     </IconButton>
                     {row.status === 'draft' && (
                       <>
-                        <IconButton label="Edit draft" size="sm" onClick={() => openEditDraftModal(row.id)}>
+                        <IconButton label="Edit draft" size="sm" disabled={loadingOptions || Boolean(optionsError)} onClick={() => openEditDraftModal(row.id)}>
                           <Pencil className="h-3.5 w-3.5" />
                         </IconButton>
                         <IconButton
@@ -648,13 +731,14 @@ export default function PurchasesPage() {
 
       {/* Create / Edit Draft Purchase Modal */}
       <Modal
-        open={formOpen}
-        onClose={() => setFormOpen(false)}
+        open={formOpen && !creatingProduct}
+        onClose={() => { if (!formSaving) setFormOpen(false); }}
         title={editingId ? 'Edit Draft Purchase' : 'New Purchase'}
         size="xl"
         footer={
           <>
-            <Button variant="outline" size="sm" onClick={() => setFormOpen(false)}>
+            {formError && <p role="alert" className="mr-auto min-w-0 max-w-sm break-words text-xs text-rose-600 dark:text-rose-400">{formError}</p>}
+            <Button variant="outline" size="sm" disabled={formSaving} onClick={() => setFormOpen(false)}>
               Cancel
             </Button>
             <Button
@@ -675,12 +759,10 @@ export default function PurchasesPage() {
           </>
         }
       >
-        <div className="space-y-4">
-          {formError && (
-            <p className="rounded-md bg-rose-50 px-3 py-2 text-xs text-rose-600 dark:bg-rose-950/40 dark:text-rose-400">
-              {formError}
-            </p>
-          )}
+        <fieldset disabled={formSaving} className="min-w-0 space-y-4">
+          <p className="text-xs text-[var(--text-muted)]">
+            Save a draft to finish later. Receive the goods to add stock and record any payment.
+          </p>
 
           <div className="grid gap-3 sm:grid-cols-3">
             <div ref={supplierBoxRef} className="relative space-y-1.5">
@@ -752,6 +834,7 @@ export default function PurchasesPage() {
                                 setForm((f) => ({ ...f, supplier_id: String(s.id) }));
                                 setSupplierSearch(s.name);
                                 setSupplierDropdownOpen(false);
+                                barcodeInput.current?.focus({ preventScroll: true });
                               }}
                               className={`flex w-full items-center justify-between px-3 py-2 text-left text-xs hover:bg-[var(--bg-hover)] ${
                                 String(form.supplier_id) === String(s.id)
@@ -782,6 +865,7 @@ export default function PurchasesPage() {
             </div>
             <Input
               label="Supplier Invoice #"
+              maxLength={60}
               value={form.supplier_invoice_number}
               onChange={(e) => setForm((f) => ({ ...f, supplier_invoice_number: e.target.value }))}
             />
@@ -819,38 +903,50 @@ export default function PurchasesPage() {
           </div>
 
           <div className="space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-[var(--text-primary)]">
-                Purchase Products &amp; Size/Colour Matrix (Total Qty: {formatQuantity(totalPurchaseQty)})
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="mr-auto text-xs font-semibold text-[var(--text-primary)]">
+                Total quantity · {formatQuantity(totalPurchaseQty)}
               </span>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => setForm((f) => ({ ...f, items: [...f.items, makeEmptyItem()] }))}
-                disabled={products.length === 0}
-              >
-                <Plus className="h-3.5 w-3.5" />
-                Add Product
+              <div className="flex items-center gap-1">
+                <input
+                  ref={barcodeInput}
+                  autoFocus
+                  aria-label="Purchase barcode"
+                  placeholder="Scan barcode + Enter"
+                  autoComplete="off"
+                  className="h-9 w-52 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter') {
+                      event.preventDefault();
+                      scanBarcode();
+                    }
+                  }}
+                />
+                <Button variant="outline" size="sm" onClick={scanBarcode}>Add</Button>
+              </div>
+              <Button variant="outline" size="sm"
+                onClick={() => setForm((f) => ({ ...f, items: [purchaseItem(), ...f.items] }))}
+                disabled={!products.length || form.items.some((item) => !item.product_id)}>
+                <Plus className="h-3.5 w-3.5" /> Add Existing Product
+              </Button>
+              <Button variant="outline" size="sm" onClick={() => setCreatingProduct(true)}>
+                <Plus className="h-3.5 w-3.5" /> Create New Product
               </Button>
             </div>
-
-            <div className="max-h-72 space-y-3 overflow-y-auto rounded-lg border border-[var(--border-color)] p-3">
+            {scanMessage && <p role="status" className="text-xs text-[var(--accent-text)]">{scanMessage}</p>}
+            <div className="space-y-3 rounded-lg border border-[var(--border-color)] p-3">
               {form.items.length === 0 ? (
                 <p className="py-4 text-center text-xs text-[var(--text-muted)]">
-                  No active products available or added.
+                  Scan a barcode, choose an existing product or create a new one for this purchase.
                 </p>
               ) : (
                 form.items.map((item, idx) => {
                   const prod = products.find((p) => String(p.id) === String(item.product_id));
-                  const vars = prod?.variants || [];
+                  const vars = activeVariants(prod);
                   const isClothing = vars.some((v) => v.size !== 'Default' || v.colour !== 'Default');
-                  const sizes = [...new Set(vars.map((v) => v.size))];
-                  const colours = [...new Set(vars.map((v) => v.colour))];
-                  const varLookup = new Map(vars.map((v) => [`${v.size}||${v.colour}`, v]));
-                  const productQty = vars.reduce((s, v) => s + Number(item.variant_qtys?.[String(v.id)] || 0), 0);
 
                   return (
-                    <div key={idx} className="space-y-2 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)]/20 p-2.5">
+                    <div key={item.product_id + '-' + idx} className="space-y-2 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)]/20 p-2.5">
                       <div className="grid items-end gap-2 sm:grid-cols-12">
                         <div className="sm:col-span-5">
                           <div className="flex items-start gap-2.5">
@@ -872,11 +968,16 @@ export default function PurchasesPage() {
                         </div>
                         <div className="sm:col-span-2">
                           <Input
-                            label="Unit Cost"
+                            label={item.jump ? 'Base cost (₹)' : isClothing ? 'Unit cost (all)' : 'Unit cost (₹)'}
+                            min="0"
                             type="number"
                             step="0.01"
-                            value={item.unit_cost}
-                            onChange={(e) => handleItemFieldChange(idx, 'unit_cost', e.target.value)}
+                            value={item.jump?.base ?? item.unit_cost}
+                            onChange={(e) => {
+                              const base = e.target.value;
+                              if (item.jump) updateItem(idx, (row) => setPurchaseJump(row, vars, { ...row.jump, base }));
+                              else handleItemFieldChange(idx, 'unit_cost', base);
+                            }}
                           />
                         </div>
                         <div className="sm:col-span-2">
@@ -901,12 +1002,11 @@ export default function PurchasesPage() {
                           <IconButton
                             label="Remove product"
                             size="sm"
-                            onClick={() =>
-                              setForm((f) => ({
-                                ...f,
-                                items: f.items.filter((_, i) => i !== idx),
-                              }))
-                            }
+                            onClick={() => {
+                              setScanMessage('');
+                              setLastScan(null);
+                              setForm((f) => ({ ...f, items: f.items.filter((_, i) => i !== idx) }));
+                            }}
                           >
                             <Trash2 className="h-3.5 w-3.5 text-rose-500" />
                           </IconButton>
@@ -914,76 +1014,15 @@ export default function PurchasesPage() {
                       </div>
 
                       {isClothing ? (
-                        <div className="space-y-1">
-                          <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
-                            <span>Enter quantities by Size &amp; Colour</span>
-                            <span className="font-semibold text-[var(--text-primary)]">
-                              Product Qty: {formatQuantity(productQty)} {prod?.unit_short_name}
-                            </span>
-                          </div>
-                          <div className="max-h-44 overflow-auto rounded border border-[var(--border-color)] bg-[var(--bg-surface)]">
-                            <table className="w-full border-collapse text-xs">
-                              <thead className="sticky top-0 bg-[var(--bg-subtle)]">
-                                <tr>
-                                  <th className="border-b border-r border-[var(--border-color)] px-2 py-1 text-left font-semibold">
-                                    Size \ Colour
-                                  </th>
-                                  {colours.map((col) => (
-                                    <th key={col} className="border-b border-[var(--border-color)] px-2 py-1 text-center font-semibold">
-                                      <span className="inline-flex items-center gap-1">
-                                        <span
-                                          className="h-2 w-2 rounded-full border border-slate-400/50"
-                                          style={{ backgroundColor: getColourHex(col) }}
-                                        />
-                                        {col}
-                                      </span>
-                                    </th>
-                                  ))}
-                                </tr>
-                              </thead>
-                              <tbody>
-                                {sizes.map((sz) => (
-                                  <tr key={sz} className="border-b border-[var(--border-color)] last:border-b-0">
-                                    <td className="border-r border-[var(--border-color)] bg-[var(--bg-subtle)]/40 px-2 py-1 font-semibold">
-                                      {sz}
-                                    </td>
-                                    {colours.map((col) => {
-                                      const v = varLookup.get(`${sz}||${col}`);
-                                      if (!v) {
-                                        return (
-                                          <td key={col} className="p-1 text-center text-[11px] text-[var(--text-muted)]">
-                                            —
-                                          </td>
-                                        );
-                                      }
-                                      return (
-                                        <td key={v.id} className="p-1 text-center">
-                                          <input
-                                            type="number"
-                                            min="0"
-                                            step="1"
-                                            value={item.variant_qtys?.[String(v.id)] ?? ''}
-                                            placeholder="0"
-                                            onChange={(e) => handleVariantQtyChange(idx, v.id, e.target.value)}
-                                            className="w-14 rounded border border-[var(--border-color)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-right text-xs focus:border-blue-500 focus:outline-none"
-                                          />
-                                          <div className="text-[10px] text-[var(--text-muted)]">
-                                            Stk: {Number(v.current_stock)}
-                                            {v.cost_price != null && Number(v.cost_price) !== Number(prod?.cost_price ?? 0) && (
-                                              <span className="ml-1 font-medium text-[var(--text-secondary)]">
-                                                · ₹{Number(v.cost_price).toFixed(0)}
-                                              </span>
-                                            )}
-                                          </div>
-                                        </td>
-                                      );
-                                    })}
-                                  </tr>
-                                ))}
-                              </tbody>
-                            </table>
-                          </div>
-                        </div>
+                        <PurchaseVariants
+                          item={item}
+                          variants={vars}
+                          unit={prod.unit_short_name}
+                          scan={idx === scannedIndex ? lastScan : null}
+                          onToggleCosts={(show) => handleItemFieldChange(idx, 'showCosts', show)}
+                          onJump={(rule) => updateItem(idx, (row) => setPurchaseJump(row, vars, rule))}
+                          onChange={(field, id, value) => handleVariantChange(idx, field, id, value)}
+                        />
                       ) : (
                         vars[0] && (
                           <div className="w-40">
@@ -992,8 +1031,9 @@ export default function PurchasesPage() {
                               type="number"
                               min="0"
                               step="1"
-                              value={item.variant_qtys?.[String(vars[0].id)] ?? '0'}
-                              onChange={(e) => handleVariantQtyChange(idx, vars[0].id, e.target.value)}
+                              placeholder="0"
+                              value={item.variant_qtys[vars[0].id] ?? ''}
+                              onChange={(e) => handleVariantChange(idx, 'variant_qtys', vars[0].id, e.target.value)}
                             />
                           </div>
                         )
@@ -1006,12 +1046,37 @@ export default function PurchasesPage() {
           </div>
 
           <div className="grid gap-4 sm:grid-cols-2">
-            <Textarea
-              label="Notes"
-              rows={2}
-              value={form.notes}
-              onChange={(e) => setForm((f) => ({ ...f, notes: e.target.value }))}
-            />
+            <div className="space-y-2">
+              <div className="grid grid-cols-2 items-end gap-2">
+                <div>
+                  <div className="mb-1.5 flex items-center justify-between text-xs font-semibold">
+                    <label htmlFor="purchase-paid">Paid now (₹)</label>
+                    <button type="button" className="text-[var(--accent-text)]"
+                      onClick={() => setForm((f) => ({ ...f, paid: preview.grandTotal.toFixed(2) }))}>Full</button>
+                  </div>
+                  <Input id="purchase-paid" type="number" placeholder="0.00" min="0" step="0.01"
+                    value={form.paid} onChange={(e) => setForm((f) => ({ ...f, paid: e.target.value }))} />
+                </div>
+                <Select label="Payment method" value={form.method}
+                  onChange={(e) => setForm((f) => ({ ...f, method: e.target.value }))}
+                  options={[
+                    { value: 'cash', label: 'Cash' }, { value: 'upi', label: 'UPI' },
+                    { value: 'card', label: 'Card' }, { value: 'bank_transfer', label: 'Bank transfer' },
+                    { value: 'cheque', label: 'Cheque' }, { value: 'other', label: 'Other' },
+                  ]} />
+              </div>
+              {Number(form.paid) > 0 && (
+                <>
+                  <Input label="Payment reference (optional)" maxLength={100} value={form.reference}
+                    onChange={(e) => setForm((f) => ({ ...f, reference: e.target.value }))} />
+                  <p className="text-xs text-[var(--text-muted)]">
+                    Receiving records this payment today. Reverse it in Payments before cancelling a paid purchase.
+                  </p>
+                </>
+              )}
+              <Textarea label="Notes" rows={2} value={form.notes}
+                onChange={(e) => setForm((f) => ({ ...f, notes: e.target.value }))} />
+            </div>
             <div className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)]/50 p-3 text-xs space-y-1">
               <div className="flex justify-between">
                 <span className="text-[var(--text-muted)]">Subtotal:</span>
@@ -1025,27 +1090,28 @@ export default function PurchasesPage() {
                 <span className="text-[var(--text-muted)]">Taxable:</span>
                 <span>{formatCurrency(preview.taxableTotal)}</span>
               </div>
-              {form.supply_type === 'intra_state' ? (
-                <>
-                  <div className="flex justify-between">
-                    <span className="text-[var(--text-muted)]">CGST + SGST:</span>
-                    <span>{formatCurrency(preview.cgstTotal + preview.sgstTotal)}</span>
-                  </div>
-                </>
-              ) : (
-                <div className="flex justify-between">
-                  <span className="text-[var(--text-muted)]">IGST:</span>
-                  <span>{formatCurrency(preview.igstTotal)}</span>
-                </div>
-              )}
+              <div className="flex justify-between">
+                <span className="text-[var(--text-muted)]">{form.supply_type === 'intra_state' ? 'CGST + SGST' : 'IGST'}</span>
+                <span>{formatCurrency(preview.taxTotal)}</span>
+              </div>
               <div className="flex justify-between border-t border-[var(--border-color)] pt-1.5 font-semibold text-[var(--text-primary)]">
                 <span>Estimated Grand Total:</span>
                 <span>{formatCurrency(preview.grandTotal)}</span>
               </div>
+              <div className="flex justify-between pt-1.5 font-semibold">
+                <span>Balance due</span>
+                <span>{balance < 0 ? 'Payment exceeds total' : formatCurrency(balance)}</span>
+              </div>
             </div>
           </div>
-        </div>
+        </fieldset>
       </Modal>
+
+      {creatingProduct && (
+        <Suspense fallback={<LoadingSpinner label="Opening product form..." />}>
+          <PurchaseProductEditor onPurchaseCreated={includeNewProduct} onPurchaseCancel={() => setCreatingProduct(false)} />
+        </Suspense>
+      )}
 
       {/* Purchase Detail Modal */}
       <Modal
@@ -1084,6 +1150,12 @@ export default function PurchasesPage() {
                 <span className="text-[var(--text-muted)]">Grand Total</span>
                 <p className="mt-0.5 font-semibold text-[var(--text-primary)]">{formatCurrency(detail.total_amount)}</p>
               </div>
+              {detail.status === 'received' && (
+                <>
+                  <div>Paid<p className="mt-0.5 font-semibold">{formatCurrency(detail.paid_amount)}</p></div>
+                  <div>Balance due<p className="mt-0.5 font-semibold">{formatCurrency(detail.balance_amount)}</p></div>
+                </>
+              )}
             </div>
 
             <Table

@@ -18,6 +18,17 @@ final class ReturnController
         $this->service = $service ?? new ReturnService();
     }
 
+    public function sources(Request $request): void
+    {
+        $q = Validator::validate($request->allQuery(), [
+            'kind' => 'required|in:sales,purchase',
+            'document_id' => 'nullable|integer|min_value:1',
+            'barcode' => 'nullable|string|max:64',
+            'search' => 'nullable|string|max:120',
+        ]);
+        JsonResponse::success('Return sources retrieved.', $this->service->sources($q));
+    }
+
     public function indexSales(Request $request): void
     {
         $q = Validator::validate($request->allQuery(), [

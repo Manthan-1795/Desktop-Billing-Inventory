@@ -117,6 +117,26 @@ final class PurchaseRepository extends BaseRepository
         ];
     }
 
+    /** Serialize invoice-number checks even if the supplier has no previous bills. */
+    public function lockSupplier(int $supplierId): ?array
+    {
+        return $this->fetchOne(
+            'SELECT id, is_active FROM suppliers WHERE id = :id FOR UPDATE',
+            ['id' => $supplierId]
+        );
+    }
+
+    public function findBillReference(int $supplierId, string $number, int $exceptId): ?array
+    {
+        return $this->fetchOne(
+            "SELECT purchase_number FROM purchases
+             WHERE supplier_id = :supplier AND TRIM(supplier_invoice_number) = :number
+               AND id <> :except_id AND status <> 'cancelled'
+             LIMIT 1 FOR UPDATE",
+            ['supplier' => $supplierId, 'number' => $number, 'except_id' => $exceptId]
+        );
+    }
+
     public function findById(int $id): ?array
     {
         return $this->fetchOne(

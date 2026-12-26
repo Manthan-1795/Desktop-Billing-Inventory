@@ -213,6 +213,28 @@ try {
         }
         assertFin($overPr, 'Purchase over-return prevented with 422');
 
+        $saleLine = $retService->sources(['kind' => 'sales', 'document_id' => $invId])[0];
+        $purchaseLine = $retService->sources(['kind' => 'purchase', 'document_id' => $purId])[0];
+        assertFin((int) $saleLine['quantity'] === 4 && (int) $saleLine['returned_quantity'] === 2
+            && $saleLine['credit_paise'] === 80000, 'Sales lookup separates sold and previously returned quantity');
+        assertFin((int) $purchaseLine['quantity'] === 5 && (int) $purchaseLine['returned_quantity'] === 2
+            && $purchaseLine['credit_paise'] === 59000, 'Purchase lookup includes prior returns and tax');
+        foreach (['sales' => $saleLine, 'purchase' => $purchaseLine] as $kind => $line) {
+            $matches = $retService->sources(['kind' => $kind, 'barcode' => $line['barcode']]);
+            assertFin(count($matches) === 1 && $matches[0]['item_id'] === $line['item_id']
+                && $matches[0]['unit_price'] === $line['unit_price'], 'Barcode resolves the original ' . $kind . ' line');
+        }
+        $blocked = false;
+        try {
+            $retService->createSalesReturn([
+                'invoice_id' => $invId, 'return_date' => $today,
+                'items' => array_fill(0, 2, ['invoice_item_id' => $invItemId, 'quantity' => 2]),
+            ]);
+        } catch (ValidationException $e) {
+            $blocked = true;
+        }
+        assertFin($blocked && (int) $prodRepo->findById($prodId)['current_stock'] === 10, 'Duplicate return lines cannot bypass the limit');
+
         // Dashboard balance compatibility:
         // Invoice 800 - paid 300 - returns 400 = +100.00 receivable
         // Purchase 590 - paid 0 - returns 236 = +354.00 payable
